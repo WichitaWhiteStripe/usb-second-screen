@@ -22,17 +22,26 @@ def main():
     if a.command == "probe":
         return
     cmd = video.ffmpeg_cmd(a.ffmpeg, out)
+    state = None  # 只在状态变化时记日志，避免每 2 秒刷屏
+
+    def note(new, msg):
+        nonlocal state
+        if state != new:
+            state = new
+            log(msg)
+
     while True:
         try:
             usb = [d for d in usbmux.list_devices() if d["conn"] == "USB"]
         except (ConnectionError, OSError) as e:
-            log(f"查询设备失败，2 秒后重试：{e}"); time.sleep(2); continue
+            note("list-err", f"查询设备失败，持续重试：{e}"); time.sleep(2); continue
         if not usb:
-            time.sleep(2); continue
+            note("wait", "等待 iPad 接入（USB）"); time.sleep(2); continue
         try:
             sock = usbmux.connect(usb[0]["id"], PORT)
         except (ConnectionError, OSError) as e:
-            log(f"连不上 iPad：{e}"); time.sleep(2); continue
+            note("conn-err", f"连不上 iPad（持续重试）：{e}"); time.sleep(2); continue
+        state = "connected"
         log("已连上 iPad，开始推流")
         try:
             session.run_once(sock, cmd, rect, log)

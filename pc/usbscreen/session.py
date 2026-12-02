@@ -1,6 +1,8 @@
 """一次连接：发画面 + 光标，读回 iPad 统计；任一方向出错即结束。"""
 import json
+import socket
 import threading
+import time
 
 from . import cursor, protocol
 from .video import VideoSource
@@ -54,18 +56,28 @@ class Session:
                     if mtype == protocol.PING:
                         self.send(protocol.PING, payload)
                     elif mtype == protocol.STATS:
-                        self.log(f"iPad {json.loads(payload)}")
-        except (OSError, ValueError):
-            pass
+                        try:
+                            self.log(f"iPad {json.loads(payload)}")
+                        except ValueError:
+                            self.log(f"STATS 不是合法 JSON，已忽略：{payload[:80]!r}")
+        except OSError as e:
+            if not self.stop.is_set():
+                self.log(f"读取中断：{e!r}")
         self.end()
 
 
 def run_once(sock, video_cmd, rect, log, *, hook=cursor.run_hook, source_factory=VideoSource):
     s = Session(sock, log)
     src = s.src = source_factory(video_cmd)
+    def run_hook():
+        try:
+            hook(rect, s.on_move, s.stop)
+        except Exception as e:
+            log(f"鼠标钩子不可用，继续只推画面：{e!r}")
+
     threads = [threading.Thread(target=s.reader, daemon=True),
                threading.Thread(target=s.cursor_sender, daemon=True),
-               threading.Thread(target=hook, args=(rect, s.on_move, s.stop), daemon=True)]
+               threading.Thread(target=run_hook, daemon=True)]
     for t in threads:
         t.start()
     try:
@@ -75,14 +87,21 @@ def run_once(sock, video_cmd, rect, log, *, hook=cursor.run_hook, source_factory
             s.send(protocol.VIDEO, frame)
         if not s.stop.is_set():
             # 画面源自己结束了（ffmpeg 退出），对端还好好的：属异常
-            log(f"画面源结束：returncode={src.returncode}\n{src.stderr_tail()}")
+            for _ in range(20):  # 管道 EOF 后进程码/stderr 可能稍晚才就绪
+                if src.returncode is not None:
+                    break
+                time.sleep(0.05)
+            time.sleep(0.1)
+            log(f"画面源自行结束：returncode={src.returncode}\n{src.stderr_tail()}")
     except OSError as e:
         log(f"发送中断：{e}")
     finally:
         s.stop.set()
         src.close()
-        if src.returncode not in (None, 0):
-            log(f"ffmpeg 退出码 {src.returncode}\n{src.stderr_tail()}")
+        try:
+            sock.shutdown(socket.SHUT_RDWR)  # 唤醒阻塞在 recv 的 reader
+        except OSError:
+            pass
         try:
             sock.close()
         except OSError:
