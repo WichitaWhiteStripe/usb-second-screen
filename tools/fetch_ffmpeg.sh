@@ -8,7 +8,7 @@ TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 fetch() { # fetch <url> <out>
   curl -fsSL --noproxy '*' --connect-timeout 15 --speed-limit 100000 --speed-time 10 -o "$2" "$1" \
-    || { echo "直连失败或太慢，改走代理" >&2; curl -fsSL --connect-timeout 15 --retry 5 --retry-delay 3 --retry-all-errors -o "$2" "$1"; }
+    || { echo "直连失败或太慢，改走代理" >&2; curl -fsSL --connect-timeout 15 --max-time 1800 --retry 5 --retry-delay 3 --retry-all-errors -o "$2" "$1"; }
 }
 fetch "$URL" "$TMP/ff.zip"
 fetch "$URL.sha256" "$TMP/ff.zip.sha256"
