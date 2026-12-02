@@ -26,5 +26,18 @@ class NormalizeTest(unittest.TestCase):
         self.assertLess(x, 0)
 
 
+@unittest.skipUnless(sys.platform == "win32", "cursor 仅 Windows")
+class RunHookStopTest(unittest.TestCase):
+    def test_stop_already_set_returns(self):
+        import threading
+        from usbscreen.cursor import run_hook
+        stop = threading.Event()
+        stop.set()
+        th = threading.Thread(target=run_hook, args=((0, 0, 1600, 1200), lambda *a: None, stop), daemon=True)
+        th.start()
+        th.join(1)
+        self.assertFalse(th.is_alive())
+
+
 if __name__ == "__main__":
     unittest.main()

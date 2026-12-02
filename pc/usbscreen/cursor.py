@@ -2,6 +2,7 @@
 import ctypes
 import ctypes.wintypes as wt
 import threading
+import time
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
@@ -12,7 +13,7 @@ user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, ctypes.c_void_p, ct
 user32.CallNextHookEx.restype = LRESULT
 user32.CallNextHookEx.argtypes = [ctypes.c_void_p, ctypes.c_int, wt.WPARAM, wt.LPARAM]
 kernel32.GetModuleHandleW.restype = ctypes.c_void_p
-WM_MOUSEMOVE, WM_QUIT, WH_MOUSE_LL = 0x0200, 0x0012, 14
+WM_MOUSEMOVE, WM_QUIT, WH_MOUSE_LL, PM_NOREMOVE = 0x0200, 0x0012, 14, 0
 
 
 class MSLLHOOKSTRUCT(ctypes.Structure):
@@ -25,6 +26,7 @@ class MONITORINFO(ctypes.Structure):
 
 
 def _dpi_aware():
+    # 重复调用返回 E_ACCESSDENIED 是预期的，无害
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
 
 
@@ -54,9 +56,14 @@ def monitor_rect(width, height):
 
 
 def run_hook(rect, on_move, stop):
+    """阻塞跑消息循环，stop 置位后返回。
+
+    on_move 在钩子线程里调用，必须不阻塞：回调超过 LowLevelHooksTimeout（默认约 300ms）
+    Windows 会悄悄摘掉钩子，慢回调还会让全系统鼠标卡顿。调用方只存最新位置，由别的线程去发。
+    """
     _dpi_aware()
 
-    @HOOKPROC
+    @HOOKPROC  # proc 必须活到 UnhookWindowsHookEx（它是仍在运行的函数的局部变量）
     def proc(code, wparam, lparam):
         if code == 0 and wparam == WM_MOUSEMOVE:
             pt = ctypes.cast(lparam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents.pt
@@ -71,12 +78,17 @@ def run_hook(rect, on_move, stop):
     if not hook:
         raise OSError("安装鼠标钩子失败")
 
+    msg = wt.MSG()
+    user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_NOREMOVE)  # 先建好本线程消息队列，WM_QUIT 才不会丢
+
     def waiter():
         stop.wait()
-        user32.PostThreadMessageW(tid, WM_QUIT, 0, 0)
+        for _ in range(100):
+            if user32.PostThreadMessageW(tid, WM_QUIT, 0, 0):
+                return
+            time.sleep(0.01)
 
     threading.Thread(target=waiter, daemon=True).start()
-    msg = wt.MSG()
     while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
         pass
     user32.UnhookWindowsHookEx(ctypes.c_void_p(hook))
