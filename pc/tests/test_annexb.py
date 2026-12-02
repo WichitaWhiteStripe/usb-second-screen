@@ -23,6 +23,23 @@ class SplitterTest(unittest.TestCase):
         out += s.flush()
         self.assertEqual(out, [SPS + PPS + IDR, P1, P2])
 
+    def test_emits_frame_as_soon_as_next_frame_header_arrives(self):
+        s = AccessUnitSplitter()
+        out = s.feed(SPS + PPS + IDR + P1[:6])
+        self.assertEqual(out, [SPS + PPS + IDR])
+        out += s.feed(P1[6:] + P2) + s.flush()
+        self.assertEqual(out, [SPS + PPS + IDR, P1, P2])
+
+    def test_empty_nal_is_dropped(self):
+        s = AccessUnitSplitter()
+        out = s.feed(SPS + PPS + IDR + b"\x00\x00\x01" + P1 + P2) + s.flush()
+        self.assertEqual(out, [SPS + PPS + IDR, P1, P2])
+
+    def test_flush_ignores_truncated_start_code(self):
+        for tail in (b"\x00\x00\x00", b"\x00\x00\x01"):
+            s = AccessUnitSplitter()
+            self.assertEqual(s.feed(IDR + tail) + s.flush(), [IDR])
+
 
 if __name__ == "__main__":
     unittest.main()

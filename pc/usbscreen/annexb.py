@@ -17,6 +17,23 @@ def _find_start_codes(buf):
     return res
 
 
+def _nal_info(nal):
+    """返回 (类型, 是否新帧开头)。头字节缺失返回 None；片的 first_mb 字节还没到时新帧标记为 None。"""
+    if len(nal) < 3:
+        return None
+    h = 4 if nal[2] == 0 else 3
+    if len(nal) <= h:
+        return None
+    t = nal[h] & 0x1F
+    if t in (7, 9):
+        return t, True
+    if t in (1, 5):
+        if len(nal) <= h + 1:
+            return t, None
+        return t, bool(nal[h + 1] & 0x80)
+    return t, False
+
+
 class AccessUnitSplitter:
     def __init__(self):
         self._buf = bytearray()  # 只保留最后一个还没收完的 NAL，所以每次从头扫也很便宜
@@ -24,11 +41,12 @@ class AccessUnitSplitter:
         self._has_slice = False
 
     def _take_nal(self, nal):
-        h = 4 if nal[2] == 0 else 3
-        t = nal[h] & 0x1F
-        first_slice = t in (1, 5) and len(nal) > h + 1 and nal[h + 1] & 0x80
+        info = _nal_info(nal)
+        if info is None:  # 起始码后面没有字节（空 NAL 或截断），丢弃
+            return []
+        t, new_au = info
         out = []
-        if (t in (7, 9) or first_slice) and self._has_slice:
+        if new_au and self._has_slice:
             out.append(b"".join(self._nals))
             self._nals, self._has_slice = [], False
         self._nals.append(bytes(nal))
@@ -46,13 +64,25 @@ class AccessUnitSplitter:
             cut = b
         if cut:
             del self._buf[:cut]
+        # 尾部那条还没收完的 NAL 已能看出是新帧开头：不等它收完，先把上一帧吐出来
+        # 它留在 _buf 里，收完后照常走 _take_nal，不会重复计入
+        if codes and self._has_slice:
+            info = _nal_info(self._buf[codes[-1][0] - cut:])
+            if info and info[1]:
+                out.append(b"".join(self._nals))
+                self._nals, self._has_slice = [], False
         return out
 
     def flush(self):
         out = []
-        if self._buf:
-            out += self._take_nal(self._buf)
-            self._buf = bytearray()
+        # 尾部连续两个以上零字节是截断的起始码（00 00 / 00 00 00），去掉；不以起始码开头的残渣丢弃
+        tail = bytes(self._buf)
+        if tail.endswith(b"\x00\x00"):
+            tail = tail.rstrip(b"\x00")
+        codes = _find_start_codes(tail)
+        if codes and codes[0][0] == 0:
+            out += self._take_nal(tail)
+        self._buf = bytearray()
         if self._nals:
             out.append(b"".join(self._nals))
             self._nals, self._has_slice = [], False
