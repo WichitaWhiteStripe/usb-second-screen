@@ -20,6 +20,7 @@ final class ViewController: UIViewController, ServerDelegate {
     private let dot = CALayer()
     private let status = UILabel()
     private var lastStats = CACurrentMediaTime()
+    private let sendQueue = DispatchQueue(label: "stats.send")
 
     override var prefersStatusBarHidden: Bool { true }
 
@@ -60,7 +61,7 @@ final class ViewController: UIViewController, ServerDelegate {
         lastStats = now
         let s = decoder.takeStats()
         let json = String(format: "{\"decode_fps\":%d,\"decode_errors\":%d,\"decode_ms_avg\":%.2f,\"decode_ms_max\":%.2f}", s.fps, s.errors, s.avgMs, s.maxMs)
-        server.send(type: .stats, payload: Data(json.utf8))
+        sendQueue.async { [server] in server.send(type: .stats, payload: Data(json.utf8)) }
     }
 
     private func enqueue(_ image: CVImageBuffer) {
@@ -85,7 +86,10 @@ final class ViewController: UIViewController, ServerDelegate {
 
     // MARK: ServerDelegate（网络线程）
     func serverStateChanged(_ text: String) {
-        DispatchQueue.main.async { self.status.text = text; self.status.isHidden = text.isEmpty }
+        DispatchQueue.main.async {
+            self.status.text = text; self.status.isHidden = text.isEmpty
+            if text.hasPrefix("连接断开") { self.videoLayer.flushAndRemoveImage(); self.dot.isHidden = true }
+        }
     }
 
     /// 收到就画：坐标换算到视频实际显示区域（4:3 铺满时就是整个屏幕）

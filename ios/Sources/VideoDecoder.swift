@@ -11,6 +11,7 @@ final class VideoDecoder {
     private var sps: Data?, pps: Data?
     private var format: CMVideoFormatDescription?
     private var session: VTDecompressionSession?
+    private var sessionInvalid = false
 
     func takeStats() -> (fps: Int, errors: Int, avgMs: Double, maxMs: Double) {
         statsLock.lock(); defer { frames = 0; errors = 0; msTotal = 0; msMax = 0; statsLock.unlock() }
@@ -50,6 +51,8 @@ final class VideoDecoder {
             default: break
             }
         }
+        statsLock.lock(); let invalid = sessionInvalid; sessionInvalid = false; statsLock.unlock()
+        if invalid { format = nil }
         if format == nil { rebuildSession() }
         guard let session = session, let format = format, !slices.isEmpty else { return }
         var avcc = Data()
@@ -73,9 +76,15 @@ final class VideoDecoder {
             if status == noErr, let image = image {
                 self.record(ok: true, ms: (CACurrentMediaTime() - t0) * 1000)
                 self.onFrame?(image)
-            } else { self.record(ok: false, ms: 0) }
+            } else {
+                if status == kVTInvalidSessionErr { self.statsLock.lock(); self.sessionInvalid = true; self.statsLock.unlock() }
+                self.record(ok: false, ms: 0)
+            }
         }
-        if st != noErr { record(ok: false, ms: 0) }
+        if st != noErr {
+            record(ok: false, ms: 0)
+            if st == kVTInvalidSessionErr { self.format = nil }  // 下一个访问单元重建会话
+        }
     }
 
     private func rebuildSession() {
@@ -93,8 +102,9 @@ final class VideoDecoder {
         let attrs: [CFString: Any] = [kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
                                       kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any]]
         var s: VTDecompressionSession?
-        VTDecompressionSessionCreate(allocator: kCFAllocatorDefault, formatDescription: f, decoderSpecification: nil,
-                                     imageBufferAttributes: attrs as CFDictionary, outputCallback: nil, decompressionSessionOut: &s)
+        let cst = VTDecompressionSessionCreate(allocator: kCFAllocatorDefault, formatDescription: f, decoderSpecification: nil,
+                                               imageBufferAttributes: attrs as CFDictionary, outputCallback: nil, decompressionSessionOut: &s)
+        if cst != noErr || s == nil { record(ok: false, ms: 0); format = nil; session = nil; return }
         session = s
         if let s = s { VTSessionSetProperty(s, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue) }
     }
