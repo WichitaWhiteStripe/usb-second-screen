@@ -11,7 +11,14 @@ def log(msg):
     print(time.strftime("%H:%M:%S"), msg, flush=True)
 
 
+def reconfigure_output():
+    # 重定向到文件时中文 Windows 默认写 GBK；统一成 UTF-8，日志才能被 utf-8 读回
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+
 def main():
+    reconfigure_output()
     ap = argparse.ArgumentParser(prog="usbscreen")
     ap.add_argument("command", choices=["run", "probe"])
     ap.add_argument("--ffmpeg", default=r"bin\ffmpeg.exe")

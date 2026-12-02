@@ -1194,15 +1194,15 @@ Expected: GitHub Actions `build-ios` 成功，日志里 `MinimumOSVersion => 12.
 
 下载 artifact → `plumesign.exe sign -p USBSecondScreen.ipa --apple-id --register-and-install --udid <usbmux DeviceID>`（DeviceID 用 `usbmux.list_devices()` 查）。Expected: `Installation complete!`。新 Bundle ID 第一次装需在 iPad「设置 → 通用 → 设备管理」确认仍为已信任。
 
-- [ ] **Step 2: 停掉 Splashtop 电脑端后运行**（避免两边同时截屏争抢；Splashtop 本身保留）
+- [ ] **Step 2: 保持 Splashtop 运行，直接运行**（仅当 ddagrab 在 Splashtop 截屏时失败，才先停掉 Splashtop 再试）
 
 Run: `cd pc && python -m usbscreen run --ffmpeg ..\bin\ffmpeg.exe > ..\run.log`，在 iPad 打开「USB副屏」。
 Expected: iPad 显示虚拟屏桌面；窗口拖入可见；白色圆点光标跟随鼠标。
 
 - [ ] **Step 3: 连续 10 分钟，统计帧率与错误**
 
-Run: `python -c "import re,statistics; L=[l for l in open('run.log',encoding='utf-8') if 'decode_fps' in l]; f=[int(re.search(r\"'decode_fps': (\d+)\",l).group(1)) for l in L]; e=sum(int(re.search(r\"'decode_errors': (\d+)\",l).group(1)) for l in L); print(len(f),'秒 中位',statistics.median(f),'最低',min(f),'错误',e)"`
-Expected: 有画面变化时帧率中位 ≥58、错误 0。（静止画面时 ddagrab 可能不出新帧，帧率低属正常，以拖动窗口期间为准。）
+Run: `python -c "import re,statistics; L=[l for l in open('run.log',encoding='utf-8',errors='replace') if 'decode_fps' in l]; f=[int(re.search(r\"'decode_fps': (\d+)\",l).group(1)) for l in L]; e=sum(int(re.search(r\"'decode_errors': (\d+)\",l).group(1)) for l in L); print(len(f),'秒 中位',statistics.median(f),'最低',min(f),'错误',e)"`
+Expected: 有画面变化时帧率中位 ≥58、错误 0。（ddagrab 默认复制上一帧维持 60 fps，静止画面也应约 60 fps，见 docs/notes/ffmpeg-probe.md；帧率低就不正常。）
 
 - [ ] **Step 4: 用户确认**
 

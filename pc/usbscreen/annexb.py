@@ -4,17 +4,19 @@
 """
 
 
-def _find_start_codes(buf):
-    """返回 [(起始码位置, 起始码长度)]。"""
-    res, i, n = [], 0, len(buf)
-    while i + 3 <= n:
-        if buf[i] == 0 and buf[i + 1] == 0:
-            if buf[i + 2] == 1:
-                res.append((i, 3)); i += 3; continue
-            if i + 4 <= n and buf[i + 2] == 0 and buf[i + 3] == 1:
-                res.append((i, 4)); i += 4; continue
-        i += 1
-    return res
+def _find_start_codes(buf, start=0):
+    """返回 [(起始码位置, 起始码长度)]，从 start 开始找；用 bytearray.find 走 C 速度。"""
+    res, n = [], len(buf)
+    i = max(start, 0)
+    while True:
+        p = buf.find(b"\x00\x00\x01", i)
+        if p < 0:
+            return res
+        if p > 0 and buf[p - 1] == 0:  # 前面还有一个 00：四字节起始码
+            res.append((p - 1, 4))
+        else:
+            res.append((p, 3))
+        i = p + 3
 
 
 def _nal_info(nal):
@@ -36,7 +38,9 @@ def _nal_info(nal):
 
 class AccessUnitSplitter:
     def __init__(self):
-        self._buf = bytearray()  # 只保留最后一个还没收完的 NAL，所以每次从头扫也很便宜
+        self._buf = bytearray()  # 只保留最后一个还没收完的 NAL
+        self._codes = []        # _buf 里已找到的起始码 [(位置, 长度)]
+        self._scan = 0          # _buf 已扫描到的位置，只扫新来的字节
         self._nals = []         # 已切出、尚未成帧的 NAL（含起始码）
         self._has_slice = False
 
@@ -55,19 +59,29 @@ class AccessUnitSplitter:
 
     def feed(self, data):
         self._buf += data
-        codes = _find_start_codes(self._buf)
+        buf, codes = self._buf, self._codes
+        # 回退 3 字节，找跨两次 feed 的起始码；不早于上个起始码之后，避免重复
+        floor = codes[-1][0] + codes[-1][1] if codes else 0
+        start = max(self._scan - 3, floor)
+        # 起始码前一个字节的 00 判四字节；start 之前的字节也要能看到，所以单独处理
+        for p in _find_start_codes(buf, start):
+            codes.append(p)
+        self._scan = len(buf)
         out = []
         # 最后一个起始码之后的 NAL 可能还没收完，留着
         cut = 0
         for (a, _), (b, _) in zip(codes, codes[1:]):
-            out += self._take_nal(self._buf[a:b])
+            out += self._take_nal(buf[a:b])
             cut = b
         if cut:
-            del self._buf[:cut]
+            del buf[:cut]
+            self._scan -= cut
+            codes[:] = [(a - cut, n) for a, n in codes[-1:]]
         # 尾部那条还没收完的 NAL 已能看出是新帧开头：不等它收完，先把上一帧吐出来
         # 它留在 _buf 里，收完后照常走 _take_nal，不会重复计入
         if codes and self._has_slice:
-            info = _nal_info(self._buf[codes[-1][0] - cut:])
+            a = codes[-1][0]
+            info = _nal_info(buf[a:a + 8])
             if info and info[1]:
                 out.append(b"".join(self._nals))
                 self._nals, self._has_slice = [], False
@@ -83,6 +97,7 @@ class AccessUnitSplitter:
         if codes and codes[0][0] == 0:
             out += self._take_nal(tail)
         self._buf = bytearray()
+        self._codes, self._scan = [], 0
         if self._nals:
             out.append(b"".join(self._nals))
             self._nals, self._has_slice = [], False

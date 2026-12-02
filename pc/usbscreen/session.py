@@ -4,7 +4,7 @@ import socket
 import threading
 import time
 
-from . import cursor, protocol
+from . import protocol
 from .video import VideoSource
 
 
@@ -66,7 +66,10 @@ class Session:
         self.end()
 
 
-def run_once(sock, video_cmd, rect, log, *, hook=cursor.run_hook, source_factory=VideoSource):
+def run_once(sock, video_cmd, rect, log, *, hook=None, source_factory=VideoSource):
+    if hook is None:
+        from . import cursor  # 延迟导入：cursor 在导入时要用 ctypes.windll，非 Windows 上会失败
+        hook = cursor.run_hook
     s = Session(sock, log)
     src = s.src = source_factory(video_cmd)
     def run_hook():

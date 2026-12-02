@@ -66,7 +66,7 @@ class VideoSource:
     def frames(self):
         while True:
             try:
-                chunk = self._p.stdout.read(65536)
+                chunk = self._p.stdout.read(1 << 20)
             except (ValueError, OSError):
                 chunk = b""
             if not chunk:

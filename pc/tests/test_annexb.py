@@ -1,3 +1,4 @@
+import time
 import unittest
 from usbscreen.annexb import AccessUnitSplitter
 
@@ -39,6 +40,32 @@ class SplitterTest(unittest.TestCase):
         for tail in (b"\x00\x00\x00", b"\x00\x00\x01"):
             s = AccessUnitSplitter()
             self.assertEqual(s.feed(IDR + tail) + s.flush(), [IDR])
+
+    def test_start_code_split_across_every_boundary(self):
+        data = SPS + PPS + IDR + P1 + P2
+        want = [SPS + PPS + IDR, P1, P2]
+        for cut in range(1, len(data)):
+            s = AccessUnitSplitter()
+            out = s.feed(data[:cut]) + s.feed(data[cut:]) + s.flush()
+            self.assertEqual(out, want, f"cut={cut}")
+
+    def test_large_stream_in_64k_chunks_is_fast(self):
+        # 约 2 MB：一个 400 KB 的 IDR + 60 个 30 KB 的 P；负载用 1..255 循环，不含 00
+        def payload(n):
+            return bytes((i % 255) + 1 for i in range(n))
+        idr = b"\x00\x00\x00\x01\x65\x88" + payload(400_000)
+        p = b"\x00\x00\x00\x01\x41\x9a" + payload(30_000)
+        data = idr + p * 60
+        s = AccessUnitSplitter()
+        t0 = time.perf_counter()
+        out = []
+        for i in range(0, len(data), 65536):
+            out += s.feed(data[i:i + 65536])
+        out += s.flush()
+        dt = time.perf_counter() - t0
+        self.assertEqual(len(out), 61)
+        self.assertEqual(b"".join(out), data)
+        self.assertLess(dt, 0.2)
 
 
 if __name__ == "__main__":
