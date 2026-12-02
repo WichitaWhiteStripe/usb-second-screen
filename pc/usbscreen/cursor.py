@@ -1,0 +1,82 @@
+"""低级鼠标钩子：鼠标一动就回调 (x, y, 是否在虚拟屏内)，x/y 为相对虚拟屏的 0~1。"""
+import ctypes
+import ctypes.wintypes as wt
+import threading
+
+user32 = ctypes.windll.user32
+kernel32 = ctypes.windll.kernel32
+LRESULT = ctypes.c_ssize_t
+HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wt.WPARAM, wt.LPARAM)
+user32.SetWindowsHookExW.restype = ctypes.c_void_p
+user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, ctypes.c_void_p, ctypes.c_ulong]
+user32.CallNextHookEx.restype = LRESULT
+user32.CallNextHookEx.argtypes = [ctypes.c_void_p, ctypes.c_int, wt.WPARAM, wt.LPARAM]
+kernel32.GetModuleHandleW.restype = ctypes.c_void_p
+WM_MOUSEMOVE, WM_QUIT, WH_MOUSE_LL = 0x0200, 0x0012, 14
+
+
+class MSLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [("pt", wt.POINT), ("mouseData", ctypes.c_ulong), ("flags", ctypes.c_ulong),
+                ("time", ctypes.c_ulong), ("dwExtraInfo", ctypes.c_size_t)]
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_ulong), ("rcMonitor", wt.RECT), ("rcWork", wt.RECT), ("dwFlags", ctypes.c_ulong)]
+
+
+def _dpi_aware():
+    ctypes.windll.shcore.SetProcessDpiAwareness(2)
+
+
+def normalize(x, y, rect):
+    """物理像素坐标 -> (0~1 的 x, y, 是否在矩形内)；左/上含，右/下不含。"""
+    left, top, right, bottom = rect
+    return (x - left) / (right - left), (y - top) / (bottom - top), left <= x < right and top <= y < bottom
+
+
+def monitor_rect(width, height):
+    _dpi_aware()
+    found = []
+    proc_t = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(wt.RECT), ctypes.c_long)
+
+    def cb(hmon, _hdc, _rc, _data):
+        mi = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
+        user32.GetMonitorInfoW(ctypes.c_void_p(hmon), ctypes.byref(mi))
+        r = mi.rcMonitor
+        if (r.right - r.left, r.bottom - r.top) == (width, height):
+            found.append((r.left, r.top, r.right, r.bottom))
+        return 1
+
+    user32.EnumDisplayMonitors(None, None, proc_t(cb), 0)
+    if not found:
+        raise RuntimeError(f"找不到 {width}x{height} 的显示器")
+    return found[0]
+
+
+def run_hook(rect, on_move, stop):
+    _dpi_aware()
+
+    @HOOKPROC
+    def proc(code, wparam, lparam):
+        if code == 0 and wparam == WM_MOUSEMOVE:
+            pt = ctypes.cast(lparam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents.pt
+            try:
+                on_move(*normalize(pt.x, pt.y, rect))
+            except Exception:
+                pass  # 发送失败由会话自己发现并结束，钩子不能抛异常
+        return user32.CallNextHookEx(None, code, wparam, lparam)
+
+    tid = kernel32.GetCurrentThreadId()
+    hook = user32.SetWindowsHookExW(WH_MOUSE_LL, proc, kernel32.GetModuleHandleW(None), 0)
+    if not hook:
+        raise OSError("安装鼠标钩子失败")
+
+    def waiter():
+        stop.wait()
+        user32.PostThreadMessageW(tid, WM_QUIT, 0, 0)
+
+    threading.Thread(target=waiter, daemon=True).start()
+    msg = wt.MSG()
+    while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+        pass
+    user32.UnhookWindowsHookEx(ctypes.c_void_p(hook))
