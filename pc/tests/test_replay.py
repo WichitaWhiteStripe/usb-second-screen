@@ -57,6 +57,94 @@ class FileSourceTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.make(b"", fps=30)
 
+    def test_first_frame_must_hold_sps_pps_and_idr(self):
+        for data in (self.IDR + self.P1, self.SPS + self.IDR, self.PPS + self.IDR, self.SPS + self.PPS + self.P1):
+            with self.assertRaises(ValueError, msg=data):
+                self.make(data, fps=30)
+
+
+class FakeTime:
+    """假时钟：clock() 每读一次走 0.1 ms；wait(秒) 不真睡，直接把时间拨过去；被叫停返回 True。"""
+
+    def __init__(self):
+        self.now, self.waits, self.stopped = 0.0, [], False
+
+    def clock(self):
+        self.now += 0.0001
+        return self.now
+
+    def wait(self, sec):
+        self.waits.append(sec)
+        if self.stopped:
+            return True
+        self.now += max(sec, 0)
+        return False
+
+
+class FileSourcePacingTest(unittest.TestCase):
+    def source(self, ft, fps, n_frames, **kw):
+        frames = [FileSourceTest.SPS + FileSourceTest.PPS + FileSourceTest.IDR] + [FileSourceTest.P1] * (n_frames - 1)
+        return video.FileSource(None, fps, frames=frames, clock=ft.clock, wait=ft.wait, **kw)
+
+    def run_times(self, src, ft, count, lag=None):
+        times = []
+        for i, _ in enumerate(src.frames()):
+            times.append(ft.now)
+            if lag and i == lag[0]:
+                ft.now += lag[1]
+            if len(times) == count:
+                src.close()
+        return times
+
+    def test_nth_frame_is_due_at_t0_plus_n_over_fps_across_loops(self):
+        ft = FakeTime()
+        src = self.source(ft, 50, 3)
+        t0 = ft.now
+        times = self.run_times(src, ft, 8)
+        for n, t in enumerate(times):
+            self.assertAlmostEqual(t, t0 + n / 50, delta=0.001, msg=f"第 {n} 帧")   # 第 3、6 帧是新一圈的开头
+
+    def test_does_not_wait_when_behind_and_catches_up_without_resetting_t0(self):
+        ft = FakeTime()
+        src = self.source(ft, 50, 10)
+        t0 = ft.now
+        times = self.run_times(src, ft, 6, lag=(1, 0.5))   # 第 1 帧之后消费者卡了 0.5 秒（25 帧的量）
+        self.assertAlmostEqual(times[1], t0 + 1 / 50, delta=0.001)
+        for n in (2, 3, 4, 5):   # 全落后：立刻交出，不再等，也不重置起点
+            self.assertAlmostEqual(times[n], times[1] + 0.5, delta=0.003, msg=f"第 {n} 帧不该再等")
+
+    def test_gaps_are_recorded_in_ms(self):
+        ft, gaps = FakeTime(), []
+        src = self.source(ft, 50, 3, gaps=gaps)
+        self.run_times(src, ft, 4)
+        self.assertEqual(len(gaps), 3)
+        for g in gaps:
+            self.assertAlmostEqual(g, 20.0, delta=1.0)
+
+    def test_windows_timer_resolution_is_raised_and_restored(self):
+        for how in ("done", "close", "error"):
+            winmm = mock.Mock()
+            ft = FakeTime()
+            src = self.source(ft, 50, 2, loop=(how != "done"))
+            with mock.patch.object(video, "_winmm", return_value=winmm):
+                it = src.frames()
+                next(it)
+                winmm.timeBeginPeriod.assert_called_once_with(1)
+                winmm.timeEndPeriod.assert_not_called()
+                if how == "done":
+                    list(it)
+                elif how == "close":
+                    src.close()
+                    list(it)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        it.throw(RuntimeError("x"))
+                winmm.timeEndPeriod.assert_called_once_with(1)
+
+    def test_no_winmm_off_windows(self):
+        with mock.patch.object(video.sys, "platform", "linux"):
+            self.assertIsNone(video._winmm())
+
 
 class FakeWatcher:
     def __init__(self):
@@ -108,7 +196,51 @@ class SuperviseReplayTest(unittest.TestCase):
         self.assertEqual(src.fps, 40)
         self.assertIsNone(kw["current_pos"](rect))
         self.assertTrue(any("回放" in l and "2048x1536，40 帧" in l for l in logs), logs)
-        self.assertFalse(any("模式 " in l for l in logs))
+        self.assertTrue(any("模式 replay：2048x1536，40 帧" in l for l in logs), logs)
+        self.assertFalse(any("虚拟屏" in l for l in logs))
+
+    def test_replay_shares_one_parsed_frame_table_across_epochs(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        path = os.path.join(d.name, "clip.h264")
+        with open(path, "wb") as f:
+            f.write(FileSourceTest.SPS + FileSourceTest.PPS + FileSourceTest.IDR)
+        got, stop = [], threading.Event()
+
+        def fake_run(open_conn, video_cmd, rect, log, **kw):
+            got.extend([kw["source_factory"](30), kw["source_factory"](30)])
+            stop.set()
+            return "ended"
+
+        a = argparse.Namespace(ffmpeg="ffmpeg.exe", dump_dir=None, record=False, switch=True, mode="smooth")
+        with mock.patch.object(session, "run_session", fake_run), mock.patch.object(usbmux, "DeviceWatcher", FakeWatcher), \
+                mock.patch.object(m, "log", lambda s: None), \
+                mock.patch.object(video, "load_frames", wraps=video.load_frames) as load:
+            m.supervise(a, None, None, stop, (path, 2048, 1536, 30))
+        self.assertEqual(load.call_count, 1)
+        self.assertIs(got[0]._frames, got[1]._frames)
+
+    def test_replay_command_checks_arguments_before_starting(self):
+        ap = argparse.ArgumentParser()
+        base = dict(file=None, size="2048x1536", fps=30, minutes=2)
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        junk = os.path.join(d.name, "junk.h264")
+        with open(junk, "wb") as f:
+            f.write(b"not video")
+        for over in ({"file": os.path.join(d.name, "nope.h264")}, {"file": junk}):
+            a = argparse.Namespace(**{**base, **over})
+            with mock.patch.object(m, "supervise", side_effect=AssertionError("不该起线程")), \
+                    self.assertRaises(SystemExit):
+                m.replay(a, ap)
+        good = os.path.join(d.name, "ok.h264")
+        with open(good, "wb") as f:
+            f.write(FileSourceTest.SPS + FileSourceTest.PPS + FileSourceTest.IDR)
+        for minutes in (0, -1):
+            a = argparse.Namespace(**{**base, "file": good, "minutes": minutes})
+            with mock.patch.object(m, "supervise", side_effect=AssertionError("不该起线程")), \
+                    self.assertRaises(SystemExit):
+                m.replay(a, ap)
 
     def test_parse_size(self):
         self.assertEqual(m.parse_size("2048x1536"), (2048, 1536))

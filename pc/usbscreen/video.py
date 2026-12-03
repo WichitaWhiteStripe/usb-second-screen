@@ -5,6 +5,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 
@@ -269,37 +270,82 @@ class VideoSource:
                 pass
 
 
+SPIN_S = 0.002  # 回放：粗等到截止前这么久，剩下的用短自旋补齐（Windows 的睡眠粒度太粗）
+
+
+def _winmm():
+    """Windows 的 winmm（调系统时钟粒度用）；别的平台返回 None。"""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    return ctypes.windll.winmm
+
+
+def load_frames(path):
+    """读 Annex-B 文件切成帧表。第一帧必须带 SPS、PPS 和 IDR，否则 ValueError。"""
+    with open(path, "rb") as f:
+        data = f.read()
+    splitter = AccessUnitSplitter()
+    frames = list(splitter.feed(data)) + list(splitter.flush())
+    if not frames:
+        raise ValueError(f"{path} 里没有切出任何一帧")
+    sps, pps, _, idr = split_frame(frames[0])
+    if sps is None or pps is None or not idr:
+        raise ValueError(f"{path} 的第一帧要同时带 SPS、PPS 和 IDR（编码时加 -bsf:v dump_extra，并从关键帧起头）")
+    return frames
+
+
 class FileSource:
     """回放预先编码好的 Annex-B 文件：按 fps 的节奏一帧一帧交出，到头从头再来（解码余量实验用）。
 
     接口和 VideoSource 一样（frames / close / returncode / stderr_tail）。文件整个读进内存，别给太大的（30 秒约 60 MB）。
     文件的第一帧必须带参数集和完整帧（编码时加 -bsf:v dump_extra）；每圈开头都是这个完整帧。
     loop=False 时放完一遍就结束，returncode 为 0。
+    frames：已经切好的帧表（多个世代共用，不重复读文件）；gaps：给了就把实际发帧间隔（毫秒）追加进去。
+    clock / wait：时钟和可被 close 打断的等待（测试注入；wait(秒) 返回 True 表示被叫停）。
+    第 n 帧的截止时刻永远是 t0 + n/fps（跨圈不重置）；落后了不等、不追加延迟，一路追到赶上。
     """
 
-    def __init__(self, path, fps, loop=True):
-        with open(path, "rb") as f:
-            data = f.read()
-        splitter = AccessUnitSplitter()
-        self._frames = list(splitter.feed(data)) + list(splitter.flush())
-        if not self._frames:
-            raise ValueError(f"{path} 里没有切出任何一帧")
-        self.fps, self.loop = fps, loop
+    def __init__(self, path, fps, loop=True, *, frames=None, gaps=None, clock=time.perf_counter, wait=None):
+        self._frames = frames if frames is not None else load_frames(path)
+        self.fps, self.loop, self.gaps = fps, loop, gaps
         self.returncode = None
         self._stop = threading.Event()
+        self._clock = clock
+        self._wait = wait or self._stop.wait
+
+    def _until(self, deadline):
+        """等到 deadline；被 close 叫停返回 False。"""
+        coarse = deadline - self._clock() - SPIN_S
+        if coarse > 0 and self._wait(coarse):
+            return False
+        while self._clock() < deadline:
+            if self._stop.is_set():
+                return False
+        return not self._stop.is_set()
 
     def frames(self):
-        t0, n = time.monotonic(), 0
-        while True:
-            for au in self._frames:
-                wait = t0 + n / self.fps - time.monotonic()
-                if (wait > 0 and self._stop.wait(wait)) or self._stop.is_set():
+        winmm = _winmm()
+        if winmm is not None:
+            winmm.timeBeginPeriod(1)
+        try:
+            t0, n, last = self._clock(), 0, None
+            while True:
+                for au in self._frames:
+                    if not self._until(t0 + n / self.fps):
+                        return
+                    now = self._clock()
+                    if last is not None and self.gaps is not None:
+                        self.gaps.append((now - last) * 1000)
+                    last = now
+                    yield au
+                    n += 1
+                if not self.loop:
+                    self.returncode = 0
                     return
-                yield au
-                n += 1
-            if not self.loop:
-                self.returncode = 0
-                return
+        finally:
+            if winmm is not None:
+                winmm.timeEndPeriod(1)
 
     def stderr_tail(self):
         return ""

@@ -50,7 +50,7 @@ def supervise(a, rect=None, probe=None, stop=None, replay=None):
     """一直跑：等设备 → 连 → 跑会话 → 断了按退避间隔再连。probe 做完或 stop 置位后返回。
 
     rect 不给就在找屏循环里自己取（找不到虚拟屏每 SCREEN_RETRY_S 秒重试）。
-    replay=(文件路径, 宽, 高, 帧率) 时不截屏：按这个帧率回放文件，不找虚拟屏、不切分辨率、不发光标、帧率不自动降。
+    replay=(文件路径, 宽, 高, 帧率[, 帧表, 间隔列表]) 时不截屏：按这个帧率回放文件，不找虚拟屏、不切分辨率、不发光标、帧率不自动降。
     stop 置位后循环 1 秒内退出：停掉并等 DeviceWatcher，并关掉在用的连接让正在跑的会话结束；
     会话进行中设备被拔掉（watcher 报的设备号变了）也关连接，会话随之结束。
     """
@@ -66,11 +66,14 @@ def supervise(a, rect=None, probe=None, stop=None, replay=None):
 
     out = None
     if replay is not None:
-        path, width, height, fps = replay
+        path, width, height, fps, *more = replay
+        frames = more[0] if more else video.load_frames(path)  # 只切一次，各世代共用
+        gaps = more[1] if len(more) > 1 else None
         out, rect = "回放", (0, 0, width, height)
         extra = {"fps_top": fps, "adaptive_fps": False, "hook": _no_hook, "current_pos": lambda r: None,
-                 "source_factory": lambda f: video.FileSource(path, f)}
+                 "source_factory": lambda f: video.FileSource(path, f, frames=frames, gaps=gaps)}
         log(f"回放 {path}：{width}x{height}，{fps} 帧")
+        log(f"模式 replay：{width}x{height}，{fps} 帧")  # 汇总按这一行认模式
     while out is None and not stop.is_set():
         try:
             if switch:
@@ -234,14 +237,20 @@ def parse_size(text):
 
 def replay(a, ap):
     """measure replay：把一个 .h264 文件按给定帧率推给 iPad，放 --minutes 分钟，最后打印汇总。不截屏，哪个平台都能跑。"""
-    from . import measure
+    from . import measure, video
     size = parse_size(a.size)
-    if not a.file or size is None or not 1 <= a.fps <= 120:
-        ap.error("measure replay 要 --file <h264 文件>，--size 形如 2048x1536，--fps 在 1～120")
+    if not a.file or size is None or not 1 <= a.fps <= 120 or not a.minutes > 0:
+        ap.error("measure replay 要 --file <h264 文件>，--size 形如 2048x1536，--fps 在 1～120，--minutes 大于 0")
+    try:
+        frames = video.load_frames(a.file)
+    except (OSError, ValueError) as e:
+        ap.error(f"回放文件不能用：{e}")
+    gaps = []
     global _sink
     _sink = []
     stop = threading.Event()
-    t = threading.Thread(target=supervise, args=(a, None, None, stop, (a.file, size[0], size[1], a.fps)), daemon=True)
+    t = threading.Thread(target=supervise, args=(a, None, None, stop, (a.file, size[0], size[1], a.fps, frames, gaps)),
+                         daemon=True)
     t.start()
     try:
         t.join(a.minutes * 60)
@@ -249,6 +258,9 @@ def replay(a, ap):
         pass
     stop.set()
     t.join(5)
+    if gaps:  # 自证节拍：实际发帧间隔应当贴着 1000/fps
+        log(f"回放节拍：间隔 p50/p95/max {measure.percentile(gaps, 50):.2f}/{measure.percentile(gaps, 95):.2f}/"
+            f"{max(gaps):.2f} ms（目标 {1000 / a.fps:.2f} ms，{len(gaps)} 个间隔）")
     print(measure.format_summary(measure.summarize_log(_sink)), flush=True)
 
 
