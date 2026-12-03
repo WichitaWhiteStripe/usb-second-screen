@@ -79,7 +79,7 @@ class Session:
             self.log(f"忽略过期的完整帧请求：世代 {epoch}，当前 {current}")
             return
         if cut is not None:  # 这个世代已经被叫停：iPad 连着要几次也只重来一次、只存一份码流
-            self.log("iPad 要完整帧：已在重启，忽略")
+            self.log(f"忽略重复的完整帧请求：世代 {epoch} 已在重启")
             return
         self.log(f"iPad 要完整帧：reason={reason} code={code} 世代={epoch} 已发到 seq={sent} 已确认到 seq={acked}")
         if reason == protocol.KF_DECODE_ERROR:

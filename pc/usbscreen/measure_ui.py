@@ -1,5 +1,6 @@
-"""测量用的窗口：计时窗口（相机实拍用）和清晰度测试图。纯计算在模块顶层，tkinter 只在 run_* 里导入。"""
+"""测量用的窗口：计时窗口（相机实拍用）、清晰度测试图、黑白翻转窗口。纯计算在模块顶层，tkinter 只在 run_* 里导入。"""
 import os
+import random
 import tempfile
 import time
 
@@ -185,4 +186,47 @@ def run_chart(virt, scale_percent):
     root.bind("<Escape>", lambda e: root.destroy())
     root.bind("<Button-1>", lambda e: root.destroy())
     root.focus_force()
+    root.mainloop()
+
+
+def run_flips(virt, on_flip, done, now_us):
+    """在虚拟屏上全屏黑白翻转，间隔随机 300~700 ms；每次翻转画完后调用 on_flip(时刻, 是否翻成白)。
+
+    done() 返回真时关窗返回；按 Esc 也返回。必须在主线程里调用。
+    Windows 上用 timeBeginPeriod(1) 把系统定时器精度提到 1 ms，退出时还原（同 run_timer）。
+    """
+    import tkinter as tk
+    winmm = None
+    try:
+        import ctypes
+        winmm = ctypes.windll.winmm
+        winmm.timeBeginPeriod(1)
+    except (ImportError, AttributeError, OSError):
+        winmm = None  # 非 Windows
+    try:
+        _flip_loop(tk, virt, on_flip, done, now_us)
+    finally:
+        if winmm is not None:
+            winmm.timeEndPeriod(1)
+
+
+def _flip_loop(tk, virt, on_flip, done, now_us):
+    left, top, right, bottom = virt
+    root = tk.Tk()
+    _borderless(root, (left, top, right - left, bottom - top))
+    root.configure(bg="black")
+    white = [False]
+
+    def flip():
+        if done():
+            root.destroy()
+            return
+        white[0] = not white[0]
+        root.configure(bg="white" if white[0] else "black")
+        root.update_idletasks()  # 立刻画出来；返回的时刻记作翻转时刻
+        on_flip(now_us(), white[0])
+        root.after(random.randint(300, 700), flip)
+
+    root.bind("<Escape>", lambda e: root.destroy())
+    root.after(1000, flip)
     root.mainloop()

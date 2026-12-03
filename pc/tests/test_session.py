@@ -9,6 +9,7 @@ import unittest
 
 from usbscreen import protocol as p
 from usbscreen import session, video
+from usbscreen.probe import LatencyProbe
 
 SPS = b"\x00\x00\x00\x01\x67\x64\x00\x2a"
 PPS = b"\x00\x00\x00\x01\x68\xee\x3c\x80"
@@ -428,7 +429,7 @@ class KeyframeRequestTest(Base):
         text = self.log_text()
         self.assertEqual(text.count("iPad 要完整帧：reason="), 1, text)
         self.assertEqual(text.count("出错前的码流已存到"), 1, text)
-        self.assertEqual(text.count("iPad 要完整帧：已在重启，忽略") + text.count("忽略过期的完整帧请求"), 4, text)
+        self.assertEqual(text.count("忽略重复的完整帧请求：世代 1 已在重启") + text.count("忽略过期的完整帧请求"), 4, text)
         self.assertNotIn("重新对齐（第 2 次）", text)
         names = [n for n in os.listdir(self.tap.directory) if n.endswith(".json")]
         self.assertEqual(len(names), 1, names)
@@ -689,6 +690,28 @@ class SessionUnitTest(unittest.TestCase):
         self.ctl.end("测试结束")
         t.join(2)
         self.assertFalse(t.is_alive())
+
+
+class ProbeTest(Base):
+    def test_measure_command_sent_results_reach_probe_and_session_returns_done(self):
+        pr = LatencyProbe(want=1)
+        self.start(probe=pr)
+        ctl, creader = self.ipad.wait("control", 1)
+        v, vr = self.ipad.wait("video", 1)
+        got = read(ctl, creader, 2, only=(p.MEASURE, p.PING))
+        self.assertIn((p.MEASURE, bytes([p.MEASURE_LUMA])), got)
+        seq, t = p.unpack(p.PING, next(m[1] for m in got if m[0] == p.PING))
+        ctl.sendall(p.pack(p.PONG, seq, t, t))                      # 对时：两边时钟当作一样
+        frames = [p.unpack_frame(m[1]) for m in read(v, vr, 4, only=(p.VIDEO,))]
+        epoch, fseq, _, t_out = frames[-1][:4]
+        time.sleep(0.2)
+        pr.on_flip(t_out - 10_000, True)
+        ctl.sendall(p.pack_luma(epoch, fseq, 230, t_out + 2_000, t_out + 15_000, t_out + 30_000))
+        self.t.join(4)
+        self.assertEqual(self.result, ["done"])
+        self.assertEqual(len(pr.samples), 1)
+        self.assertEqual(pr.samples[0]["flip_to_out"], 10_000)
+        self.assertIn("会话结束：测量完成", self.log_text())
 
 
 if __name__ == "__main__":
