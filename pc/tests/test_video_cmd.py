@@ -13,7 +13,7 @@ class FfmpegCmdTest(unittest.TestCase):
         self.assertIn("-b:v 15M", joined)
         self.assertIn("-maxrate 20M", joined)
         self.assertIn("-bf 0", joined)
-        self.assertIn("-g 600", joined)
+        self.assertIn(f"-g {video.GOP}", joined)  # 第 2 步里程碑 1 起不发周期关键帧
         self.assertIn("-bsf:v dump_extra", joined)
         self.assertEqual(cmd[-3:], ["-f", "h264", "pipe:1"])
 

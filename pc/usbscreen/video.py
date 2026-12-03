@@ -1,12 +1,19 @@
 """用 ffmpeg 截虚拟屏并硬件编码，按帧产出 H.264 Annex-B。"""
 import collections
+import glob
+import json
+import os
 import re
 import subprocess
 import threading
+import time
 
-from .annexb import AccessUnitSplitter
+from .annexb import AccessUnitSplitter, nal_units
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+GOP = 1000000  # 不发周期关键帧：完整帧只在编码器（重）启动时出现。取值依据见 docs/notes/step2-m1-probe.md
 
 
 def ffmpeg_cmd(ffmpeg, output_idx, fps=60, bitrate_m=15):
@@ -16,7 +23,7 @@ def ffmpeg_cmd(ffmpeg, output_idx, fps=60, bitrate_m=15):
     return [ffmpeg, "-hide_banner", "-loglevel", "error", "-fflags", "nobuffer",
             "-f", "lavfi", "-i", src,
             "-c:v", "h264_amf", "-usage", "ultralowlatency", "-rc", "cbr",
-            "-b:v", f"{bitrate_m}M", "-maxrate", f"{bitrate_m + 5}M", "-bf", "0", "-g", str(fps * 10),
+            "-b:v", f"{bitrate_m}M", "-maxrate", f"{bitrate_m + 5}M", "-bf", "0", "-g", str(GOP),
             "-bsf:v", "dump_extra", "-flush_packets", "1", "-f", "h264", "pipe:1"]
 
 
@@ -39,6 +46,101 @@ def find_output(ffmpeg, width, height):
         if parse_resolution(r.stderr) == (width, height):
             return out
     raise RuntimeError(f"找不到 {width}x{height} 的虚拟屏")
+
+
+def split_frame(au):
+    """一帧（Annex-B）→ (sps 或 None, pps 或 None, 片 NAL 列表, 是否含 IDR)。
+
+    只留片（NAL 类型 1、5）发给 iPad；参数集单独走「画面配置」消息；其余 NAL（AUD、SEI）不发。
+    """
+    sps = pps = None
+    slices, idr = [], False
+    for nal in nal_units(au):
+        t = nal[0] & 0x1F
+        if t == 7:
+            sps = nal
+        elif t == 8:
+            pps = nal
+        elif t in (1, 5):
+            slices.append(nal)
+            idr = idr or t == 5
+    return sps, pps, slices, idr
+
+
+class StreamTap:
+    """留存最近 2 秒发出的码流；iPad 报解码错误时写盘供复现，最多保留 MAX_DUMPS 份。
+
+    directory 为 None 时什么都不做。record=True 时另把当前世代的完整码流写到
+    directory/epoch-current.h264（每个世代覆盖一次），写盘时改名为同名的 -full.h264，可以直接用 ffmpeg 解码验证。
+    """
+
+    KEEP_US = 2_000_000
+    MAX_DUMPS = 5
+
+    def __init__(self, directory=None, record=False):
+        self.directory, self.record = directory, record and directory is not None
+        self._lock = threading.Lock()
+        self._ring = collections.deque()  # (seq, t_out, 一帧的原始字节)
+        self._head = None                 # 本世代第一帧（含参数集和 IDR）
+        self._file = None
+
+    def _current(self):
+        return os.path.join(self.directory, "epoch-current.h264")
+
+    def start_epoch(self):
+        with self._lock:
+            self._ring.clear()
+            self._head = None
+            self._close_file()
+            if self.record:
+                os.makedirs(self.directory, exist_ok=True)
+                self._file = open(self._current(), "wb")
+
+    def _close_file(self):
+        if self._file is not None:
+            self._file.close()
+            self._file = None
+
+    def add(self, seq, t_out, au):
+        if self.directory is None:
+            return
+        with self._lock:
+            if self._head is None:
+                self._head = au
+            self._ring.append((seq, t_out, au))
+            while t_out - self._ring[0][1] > self.KEEP_US:
+                self._ring.popleft()
+            if self._file is not None:
+                self._file.write(au)
+
+    def dump(self, tag):
+        """写盘，返回 .h264 文件路径；没有可写的内容返回 None。tag 进文件名（如 e3-s1234-c-12909）。"""
+        with self._lock:
+            if self.directory is None or not self._ring:
+                return None
+            os.makedirs(self.directory, exist_ok=True)
+            stem = os.path.join(self.directory, f"decode-error-{time.strftime('%Y%m%d-%H%M%S')}-{tag}")
+            frames = list(self._ring)
+            with open(stem + ".h264", "wb") as f:
+                if frames[0][2] is not self._head:
+                    f.write(self._head)
+                for _, _, au in frames:
+                    f.write(au)
+            with open(stem + ".json", "w", encoding="utf-8") as f:
+                json.dump({"note": "h264 文件 = 本世代第一帧 + 最近 2 秒的帧；frames 每项是 [seq, t_out 微秒, 字节数]",
+                           "frames": [[seq, t, len(au)] for seq, t, au in frames]}, f)
+            if self._file is not None:
+                self._close_file()
+                os.replace(self._current(), stem + "-full.h264")
+            old = sorted(glob.glob(os.path.join(self.directory, "decode-error-*.json")))[:-self.MAX_DUMPS]
+            for j in old:
+                for path in glob.glob(j[:-5] + "*"):
+                    os.remove(path)
+            return stem + ".h264"
+
+    def close(self):
+        with self._lock:
+            self._close_file()
 
 
 class VideoSource:
