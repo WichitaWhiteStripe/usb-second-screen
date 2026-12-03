@@ -5,6 +5,7 @@ import threading
 import time
 
 from . import protocol
+from .measure import SecondStats
 from .video import VideoSource
 
 
@@ -25,6 +26,22 @@ class Session:
         self.src = None
         self._pos = None
         self._moved = threading.Event()
+        self.stats = SecondStats()  # 每秒写一行「PC {...}」：每帧字节数、发送耗时、钩子回调延迟
+        self._stats_at = time.monotonic()
+
+    def on_hook_delay(self, ms):
+        """在钩子线程里调用，绝不阻塞：系统产生鼠标事件到回调执行隔了多少毫秒。"""
+        self.stats.add("hook_ms", ms)
+
+    def send_frame(self, frame):
+        t0 = time.perf_counter()
+        self.send(protocol.VIDEO, frame)
+        self.stats.add("bytes", len(frame))
+        self.stats.add("send_ms", round((time.perf_counter() - t0) * 1000, 2))
+        now = time.monotonic()
+        if now - self._stats_at >= 1:
+            self._stats_at = now
+            self.log("PC " + json.dumps(self.stats.take()))
 
     def send(self, mtype, payload=b""):
         with self.lock:
@@ -130,7 +147,7 @@ def run_once(sock, video_cmd, rect, log, *, hook=None, source_factory=VideoSourc
     src = s.src = source_factory(video_cmd)
     def run_hook():
         try:
-            hook(rect, s.on_move, s.stop)
+            hook(rect, s.on_move, s.stop, s.on_hook_delay)
         except Exception as e:
             log(f"鼠标钩子不可用，继续只推画面：{e!r}")
 
@@ -153,7 +170,7 @@ def run_once(sock, video_cmd, rect, log, *, hook=None, source_factory=VideoSourc
                                 log(f"重启后首帧耗时 {(time.monotonic() - s.restart_at) * 1000:.0f} ms")
                                 s.restart_at = None
                     first = False
-                s.send(protocol.VIDEO, frame)
+                s.send_frame(frame)
             if s.stop.is_set() or s.src is src:
                 break
             src = s.src  # 有意重启：换到新源继续，不算画面源自行结束

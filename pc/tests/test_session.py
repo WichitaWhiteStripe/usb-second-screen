@@ -16,7 +16,7 @@ CMD = [sys.executable, "-c",
        f"import sys,time;w=sys.stdout.buffer;w.write({SPS + PPS + IDR + P1 + P2!r});w.flush();time.sleep(600)"]
 
 
-def fake_hook(rect, on_move, stop):
+def fake_hook(rect, on_move, stop, on_delay=None):
     stop.wait()
 
 
@@ -75,6 +75,26 @@ class SessionTest(unittest.TestCase):
         self.ipad.sendall(protocol.encode(protocol.PING, b"x"))
         self.assertEqual(read_msgs(self.ipad, 1), [(protocol.PING, b"x")])
         self.assertTrue(any("STATS" in l for l in self.logs))
+
+
+class PcStatsTest(unittest.TestCase):
+    def test_one_pc_line_per_second_with_bytes_send_ms_and_hook_delay(self):
+        a, b = socket.socketpair()
+        logs = []
+        s = session.Session(a, logs.append)
+        s.on_hook_delay(2)
+        s.send_frame(b"x" * 10)
+        self.assertEqual(logs, [])  # 不满 1 秒不写
+        s._stats_at -= 1.5
+        s.send_frame(b"y" * 30)
+        self.assertEqual(len(logs), 1)
+        self.assertTrue(logs[0].startswith("PC {"))
+        d = json.loads(logs[0][3:])
+        self.assertEqual(d["bytes"], [10, 30])
+        self.assertEqual(d["hook_ms"], [2])
+        self.assertEqual(len(d["send_ms"]), 2)
+        self.assertEqual(len(read_msgs(b, 2)), 2)
+        a.close(); b.close()
 
 
 class FakeSource:
@@ -251,7 +271,8 @@ class CursorTest(unittest.TestCase):
         pc, ipad = socket.socketpair()
         logs = []
 
-        def hook(rect, on_move, stop):
+        def hook(rect, on_move, stop, on_delay=None):
+            on_delay(3)
             on_move(0.1, 0.2, True)
             time.sleep(0.3)
             on_move(0.3, 0.4, True)
@@ -270,7 +291,7 @@ class CursorTest(unittest.TestCase):
         pc, ipad = socket.socketpair()
         logs = []
 
-        def hook(rect, on_move, stop):
+        def hook(rect, on_move, stop, on_delay=None):
             raise OSError("安装鼠标钩子失败")
 
         t = threading.Thread(target=session.run_once, args=(pc, CMD, None, logs.append),

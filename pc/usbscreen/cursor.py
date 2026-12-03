@@ -13,6 +13,7 @@ user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, ctypes.c_void_p, ct
 user32.CallNextHookEx.restype = LRESULT
 user32.CallNextHookEx.argtypes = [ctypes.c_void_p, ctypes.c_int, wt.WPARAM, wt.LPARAM]
 kernel32.GetModuleHandleW.restype = ctypes.c_void_p
+kernel32.GetTickCount.restype = ctypes.c_ulong
 WM_MOUSEMOVE, WM_QUIT, WH_MOUSE_LL, PM_NOREMOVE = 0x0200, 0x0012, 14, 0
 
 
@@ -55,8 +56,17 @@ def monitor_rect(width, height):
     return found[0]
 
 
-def run_hook(rect, on_move, stop):
+def primary_size():
+    """主屏的物理像素 (宽, 高)；主屏左上角就是桌面坐标 (0, 0)。"""
+    _dpi_aware()
+    return user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+
+
+def run_hook(rect, on_move, stop, on_delay=None):
     """阻塞跑消息循环，stop 置位后返回。
+
+    on_delay（可选）每次鼠标移动回调一次，参数是「系统产生事件到本回调执行」的毫秒数
+    （钩子结构体里的时间戳与 GetTickCount 之差，精度 1 ms）。它和 on_move 一样在钩子线程里，必须不阻塞。
 
     on_move 在钩子线程里调用，必须不阻塞：回调超过 LowLevelHooksTimeout（默认约 300ms）
     Windows 会悄悄摘掉钩子，慢回调还会让全系统鼠标卡顿。调用方只存最新位置，由别的线程去发。
@@ -66,8 +76,11 @@ def run_hook(rect, on_move, stop):
     @HOOKPROC  # proc 必须活到 UnhookWindowsHookEx（它是仍在运行的函数的局部变量）
     def proc(code, wparam, lparam):
         if code == 0 and wparam == WM_MOUSEMOVE:
-            pt = ctypes.cast(lparam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents.pt
+            info = ctypes.cast(lparam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+            pt = info.pt
             try:
+                if on_delay is not None:
+                    on_delay((kernel32.GetTickCount() - info.time) & 0xFFFFFFFF)
                 on_move(*normalize(pt.x, pt.y, rect))
             except Exception:
                 pass  # 发送失败由会话自己发现并结束，钩子不能抛异常
