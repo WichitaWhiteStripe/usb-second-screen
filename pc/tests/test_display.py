@@ -120,6 +120,22 @@ class EnsureModeTest(unittest.TestCase):
         self.assertIn("--keep-display", str(c.exception))
         self.assertEqual((logs, display.find_virtual(u)[1]), ([], (1600, 1200, 60)))
 
+    def test_other_display_without_a_readable_mode_does_not_count(self):
+        u = FakeUser32(unreadable=[REAL])                              # 另一块屏当前模式读成 (0, 0, 0)：不算可用
+        with self.assertRaises(RuntimeError) as c:
+            display.ensure_mode(2048, 1536, lambda m: None, u)
+        self.assertEqual(len(u.changes), 0)
+        self.assertIn("虚拟屏是唯一一块屏", str(c.exception))
+
+    def test_mirroring_driver_does_not_count_as_another_display(self):
+        u = FakeUser32()
+        u.devices[0][2] = 0x1 | 0x8                                    # 另一块是镜像驱动（远程控制软件装的那种），不是真屏
+        with self.assertRaises(RuntimeError) as c:
+            display.ensure_mode(2048, 1536, lambda m: None, u)
+        self.assertEqual(len(u.changes), 0)
+        self.assertIn("虚拟屏是唯一一块屏", str(c.exception))
+        self.assertEqual(len(display.list_displays(u)), 2)             # 列表里照样列出来
+
     def test_only_display_already_in_the_right_mode_is_fine(self):
         u = FakeUser32(real=False)
         self.assertFalse(display.ensure_mode(1600, 1200, lambda m: None, u))

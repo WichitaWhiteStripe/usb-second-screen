@@ -12,6 +12,7 @@ from ctypes import wintypes as wt
 
 VIRTUAL_NAME = "Virtual Display Driver"  # 显示适配器的名字里含这一段的就是虚拟屏
 _ATTACHED = 0x1                          # DISPLAY_DEVICE_ATTACHED_TO_DESKTOP
+_MIRRORING = 0x8                         # DISPLAY_DEVICE_MIRRORING_DRIVER：远程控制软件装的镜像驱动，不是能看的屏
 _CURRENT = -1                            # ENUM_CURRENT_SETTINGS
 _DM_SIZE_FREQ = 0x80000 | 0x100000 | 0x400000  # DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY
 _CDS_UPDATEREGISTRY, _CDS_TEST = 0x1, 0x2
@@ -65,12 +66,8 @@ def _current(user32, name):
     return dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency
 
 
-def list_displays(user32=None):
-    """所有已接入桌面的显示器：[(设备名, 适配器名, (宽, 高, 刷新率))]。只读。
-
-    哪块屏读不到当前模式就记成 (0, 0, 0)，不耽误列出别的屏。
-    """
-    user32 = user32 or ctypes.windll.user32
+def _attached(user32):
+    """所有已接入桌面的显示器：[(设备名, 适配器名, 状态标志, (宽, 高, 刷新率))]；读不到当前模式的记成 (0, 0, 0)。"""
     out, i = [], 0
     while True:
         dd = DISPLAY_DEVICEW()
@@ -83,7 +80,15 @@ def list_displays(user32=None):
                 current = _current(user32, dd.DeviceName)
             except RuntimeError:
                 current = (0, 0, 0)
-            out.append((dd.DeviceName, dd.DeviceString, current))
+            out.append((dd.DeviceName, dd.DeviceString, dd.StateFlags, current))
+
+
+def list_displays(user32=None):
+    """所有已接入桌面的显示器：[(设备名, 适配器名, (宽, 高, 刷新率))]。只读。
+
+    哪块屏读不到当前模式就记成 (0, 0, 0)，不耽误列出别的屏。
+    """
+    return [(name, adapter, mode) for name, adapter, _flags, mode in _attached(user32 or ctypes.windll.user32)]
 
 
 def find_virtual(user32=None):
@@ -118,7 +123,8 @@ def ensure_mode(width, height, log, user32=None):
     if target is None:
         return False
     hint = "可以在「设置 → 系统 → 屏幕」里手动把虚拟屏改成这个分辨率，再加 --keep-display 启动"
-    if not any(n != name for n, _adapter, _mode_now in list_displays(user32)):  # 切坏了没有别的屏可以用来改回去
+    if not any(n != name and mode[:2] != (0, 0) and not flags & _MIRRORING      # 切坏了没有别的屏可以用来改回去；
+               for n, _adapter, flags, mode in _attached(user32)):              # 读不到模式的屏、镜像驱动不算数
         raise RuntimeError("虚拟屏是唯一一块屏，自动切分辨率可能让你看不到任何画面，已跳过；"
                            "请接上/打开内屏后再试，或用 --keep-display 并在显示设置里手动切")
     dm = _mode()
