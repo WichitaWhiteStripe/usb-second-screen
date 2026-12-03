@@ -18,6 +18,7 @@ class Session:
         self._rlock = threading.Lock()
         self._last_restart = float("-inf")
         self._timer = None
+        self.awaiting_first = True  # 当前源还没吐出首帧（其首帧必为 IDR，此时的请求无意义）
         self.restart_at = None  # 最近一次重启的时刻，视频循环见到新源首帧后清空
         self.lock = threading.Lock()  # 视频循环与光标发送线程共用一个 socket
         self.stop = threading.Event()
@@ -49,8 +50,8 @@ class Session:
     def request_keyframe(self):
         """iPad 要完整帧：重启编码器（新进程首帧即 IDR）。2 秒内至多一次，窗口内的请求合并成到期后补一次。"""
         with self._rlock:
-            if self.stop.is_set():
-                return
+            if self.stop.is_set() or self.awaiting_first:
+                return  # 新源首帧必是 IDR：此时的请求直接丢弃，不延后
             wait = self._last_restart + self.RESTART_MIN_INTERVAL - time.monotonic()
             if wait > 0:
                 if self._timer is None:
@@ -63,7 +64,7 @@ class Session:
     def _deferred_restart(self):
         with self._rlock:
             self._timer = None
-            if not self.stop.is_set():
+            if not self.stop.is_set() and not self.awaiting_first:
                 self._restart_locked()
 
     def _restart_locked(self):
@@ -73,10 +74,15 @@ class Session:
         old = self.src
         try:
             self.restart_at = time.monotonic()
-            self.src = self.source_factory(self.video_cmd)  # 先换上新源，视频循环见到后切过去
+            new = self.source_factory(self.video_cmd)
         except Exception as e:
             self.log(f"重启编码器失败：{e!r}")
             self.end()
+            return
+        self.awaiting_first = True
+        self.src = new  # 先换上新源，视频循环见到后切过去
+        if self.stop.is_set():  # end() 可能在换源前已读过旧 src：这里补关，避免残留 ffmpeg
+            new.close()
             return
         if old is not None:
             old.close()  # 旧源的 frames() 随之结束
@@ -139,10 +145,14 @@ def run_once(sock, video_cmd, rect, log, *, hook=None, source_factory=VideoSourc
             for frame in src.frames():
                 if s.stop.is_set() or s.src is not src:
                     break
-                if first and s.restart_at is not None:
-                    log(f"重启后首帧耗时 {(time.monotonic() - s.restart_at) * 1000:.0f} ms")
-                    s.restart_at = None
-                first = False
+                if first:
+                    with s._rlock:
+                        if s.src is src:
+                            s.awaiting_first = False
+                            if s.restart_at is not None:
+                                log(f"重启后首帧耗时 {(time.monotonic() - s.restart_at) * 1000:.0f} ms")
+                                s.restart_at = None
+                    first = False
                 s.send(protocol.VIDEO, frame)
             if s.stop.is_set() or s.src is src:
                 break

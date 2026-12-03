@@ -97,6 +97,7 @@ class FakeSource:
 class SeqSource:
     """每个实例吐一帧 F<序号>，然后挂起到被 close。"""
     created = []
+    gates = {}  # 序号 -> Event：该源要等 Event 置位才吐第一帧
     returncode = None
 
     def __init__(self, cmd):
@@ -105,6 +106,12 @@ class SeqSource:
         self.ev = threading.Event()
 
     def frames(self):
+        g = SeqSource.gates.get(self.n)
+        if g is not None:
+            while not g.is_set() and not self.ev.is_set():
+                g.wait(0.05)
+            if self.ev.is_set():
+                return
         yield b"F%d" % self.n
         self.ev.wait()
 
@@ -118,15 +125,19 @@ class SeqSource:
 class KeyframeRequestTest(unittest.TestCase):
     def setUp(self):
         SeqSource.created = []
+        SeqSource.gates = {}
         self.pc, self.ipad = socket.socketpair()
         self.logs = []
+
+    def start(self):
         self.t = threading.Thread(target=session.run_once, args=(self.pc, ["x"], None, self.logs.append),
                                   kwargs=dict(hook=fake_hook, source_factory=SeqSource))
         self.t.start()
 
     def tearDown(self):
         self.ipad.close()
-        self.t.join(5)
+        if hasattr(self, "t"):
+            self.t.join(5)
 
     def frames_until(self, payload, timeout=5):
         end, got = time.time() + timeout, []
@@ -140,6 +151,7 @@ class KeyframeRequestTest(unittest.TestCase):
         self.assertEqual(protocol.KEYFRAME, 9)
 
     def test_keyframe_request_restarts_source(self):
+        self.start()
         self.assertEqual(self.frames_until(b"F0"), [b"F0"])
         self.ipad.sendall(protocol.encode(protocol.STATS, json.dumps({"last_error": -12909}).encode()))
         self.ipad.sendall(protocol.encode(protocol.KEYFRAME))
@@ -153,6 +165,7 @@ class KeyframeRequestTest(unittest.TestCase):
         self.assertNotIn("画面源自行结束", text)
 
     def test_burst_requests_rate_limited(self):
+        self.start()
         self.frames_until(b"F0")
         for _ in range(3):
             self.ipad.sendall(protocol.encode(protocol.KEYFRAME))
@@ -165,6 +178,63 @@ class KeyframeRequestTest(unittest.TestCase):
         self.assertEqual(len(SeqSource.created), 3)
         self.assertTrue(self.t.is_alive())
         self.assertNotIn("画面源自行结束", "\n".join(self.logs))
+
+    def test_request_before_initial_first_frame_ignored(self):
+        gate = SeqSource.gates[0] = threading.Event()
+        self.start()
+        self.ipad.sendall(protocol.encode(protocol.KEYFRAME))
+        time.sleep(0.4)
+        self.assertEqual(len(SeqSource.created), 1)
+        gate.set()
+        self.assertIn(b"F0", self.frames_until(b"F0"))
+        time.sleep(0.4)
+        self.assertEqual(len(SeqSource.created), 1)
+
+    def test_requests_while_restarted_source_has_no_frame_not_deferred(self):
+        gate = SeqSource.gates[1] = threading.Event()
+        self.start()
+        self.frames_until(b"F0")
+        self.ipad.sendall(protocol.encode(protocol.KEYFRAME))
+        time.sleep(0.4)
+        self.assertEqual(len(SeqSource.created), 2)
+        for _ in range(3):
+            self.ipad.sendall(protocol.encode(protocol.KEYFRAME))
+            time.sleep(0.1)
+        time.sleep(2.5)  # 窗口到期也不该有延后重启
+        self.assertEqual(len(SeqSource.created), 2)
+        gate.set()
+        self.assertIn(b"F1", self.frames_until(b"F1"))
+
+
+class RestartRaceTest(unittest.TestCase):
+    def test_end_during_restart_closes_new_source(self):
+        a, b = socket.socketpair()
+        made, entered, go = [], threading.Event(), threading.Event()
+
+        class Src(FakeSource):
+            def __init__(self, cmd):
+                super().__init__(cmd)
+                self.closed = False
+                made.append(self)
+                if len(made) == 2:
+                    entered.set()
+                    go.wait(3)
+
+            def close(self):
+                self.closed = True
+                super().close()
+
+        s = session.Session(a, print, ["x"], Src)
+        s.src = Src(["x"])
+        s.awaiting_first = False
+        t = threading.Thread(target=s.request_keyframe)
+        t.start()
+        self.assertTrue(entered.wait(3))
+        s.end()
+        go.set()
+        t.join(3)
+        self.assertTrue(made[1].closed)
+        a.close(); b.close()
 
 
 class CursorTest(unittest.TestCase):

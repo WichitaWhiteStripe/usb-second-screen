@@ -42,7 +42,10 @@ final class ViewController: UIViewController, ServerDelegate {
         status.text = "启动中"
         view.addSubview(status)
         decoder.onFrame = { [weak self] image in self?.enqueue(image) }
-        decoder.onNeedKeyframe = { [weak self] in self?.server.send(type: .keyframe, payload: Data()) }
+        decoder.onNeedKeyframe = { [weak self] in
+            guard let self = self else { return }
+            self.sendQueue.async { self.server.send(type: .keyframe, payload: Data()) }
+        }
         server.delegate = self
         server.start()
         let link = CADisplayLink(target: self, selector: #selector(tick))
