@@ -63,14 +63,14 @@ class SummarizeTest(unittest.TestCase):
         self.assertEqual(s["hook_n"], 5)  # 4294967000 被丢弃
         self.assertEqual(s["hook_ms_max"], 16)
         self.assertEqual(s["hook_ms_mean"], 31 / 5)
-        self.assertEqual(s["hook_ms_nonzero_share"], 2 / 5)
+        self.assertEqual(s["hook_ms_nonzero_pct"], 40.0)
         self.assertEqual((s["hook_cb_us_p50"], s["hook_cb_us_p99"], s["hook_cb_us_max"]), (30, 1000, 1000))
         self.assertEqual(s["hook_cb_n"], 6)
 
     def test_hook_stats_none_without_samples(self):
         s = measure.summarize_log([])
         self.assertIsNone(s["hook_ms_mean"])
-        self.assertIsNone(s["hook_ms_nonzero_share"])
+        self.assertIsNone(s["hook_ms_nonzero_pct"])
         self.assertIsNone(s["hook_cb_us_p99"])
 
     def test_empty_log(self):
@@ -95,6 +95,12 @@ class SummarizeTest(unittest.TestCase):
         self.assertIn("每帧字节 最大: 5000", text)
         self.assertIn("解码帧率最低: None", text)
 
+    def test_format_keeps_small_hook_values(self):
+        s = {key: None for key, _ in measure.LABELS}
+        s["hook_ms_mean"], s["hook_ms_nonzero_pct"] = 0.0471234, 0.3
+        text = measure.format_summary(s)
+        self.assertIn("平均（分辨率约 15.6 ms）: 0.047", text)
+        self.assertIn("hook_ms 非零样本占比 %: 0.3", text)
 
 if __name__ == "__main__":
     unittest.main()

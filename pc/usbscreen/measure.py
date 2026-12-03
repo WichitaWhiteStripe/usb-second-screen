@@ -90,7 +90,7 @@ def summarize_log(lines):
         "send_ms_max": max(send) if send else None,
         "hook_n": len(hook), "hook_ms_max": max(hook) if hook else None,
         "hook_ms_mean": sum(hook) / len(hook) if hook else None,
-        "hook_ms_nonzero_share": sum(1 for v in hook if v > 0) / len(hook) if hook else None,
+        "hook_ms_nonzero_pct": 100 * sum(1 for v in hook if v > 0) / len(hook) if hook else None,
         "hook_cb_n": len(cb), "hook_cb_us_p50": percentile(cb, 50), "hook_cb_us_p99": percentile(cb, 99),
         "hook_cb_us_max": max(cb) if cb else None,
     }
@@ -107,15 +107,17 @@ LABELS = [
     ("send_ms_max", "发送耗时 ms 最大"), ("hook_n", "钩子回调次数"), 
     ("hook_ms_max", "事件到回调入口延迟 ms 最大（分辨率约 15.6 ms）"),
     ("hook_ms_mean", "事件到回调入口延迟 ms 平均（分辨率约 15.6 ms）"),
-    ("hook_ms_nonzero_share", "事件到回调入口延迟非零占比"),
+    ("hook_ms_nonzero_pct", "hook_ms 非零样本占比 %"),
     ("hook_cb_n", "钩子回调自身耗时样本数"), ("hook_cb_us_p50", "钩子回调自身耗时 µs 中位"),
     ("hook_cb_us_p99", "钩子回调自身耗时 µs 99%"), ("hook_cb_us_max", "钩子回调自身耗时 µs 最大"),
 ]
 
 
-def _fmt(v):
-    return round(v, 2) if isinstance(v, float) else v
+def _fmt(key, v):
+    if not isinstance(v, float):
+        return v
+    return round(v, 3 if key == "hook_ms_mean" else 2)  # 毫秒以下的平均值不能被两位小数吃掉
 
 
 def format_summary(s):
-    return "\n".join(f"{label}: {_fmt(s.get(key))}" for key, label in LABELS)
+    return "\n".join(f"{label}: {_fmt(key, s.get(key))}" for key, label in LABELS)
