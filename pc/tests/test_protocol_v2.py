@@ -137,7 +137,7 @@ DECODERS = {
 
 class SharedMalformedTest(unittest.TestCase):
     def test_every_shared_malformed_vector_is_rejected(self):
-        self.assertEqual(len(MALFORMED), 27)
+        self.assertEqual(len(MALFORMED), 32)
         for v in MALFORMED:
             with self.subTest(v["name"]), self.assertRaises(p.ProtocolError):
                 DECODERS[v["decoder"]](H(v["payload_hex"]))
@@ -209,6 +209,15 @@ class HelloLimitsTest(unittest.TestCase):
     def test_brackets_inside_strings_do_not_count(self):
         raw = b'{"a":"' + b"[" * 40 + b'\\"[["}'
         self.assertEqual(p.unpack_hello(raw)["a"], "[" * 40 + '"[[')
+
+    def test_bracket_after_escaped_quote_does_not_count(self):
+        # 转义引号之后仍在字符串里；不处理转义时字符串会提前结束，后面的 17 个 [ 被当成嵌套而被拒
+        raw = b'{"a":"\\"' + b"[" * 17 + b'"}'
+        self.assertEqual(p.unpack_hello(raw)["a"], '"' + "[" * 17)
+
+    def test_many_sibling_arrays_pass(self):
+        raw = b'{"a":[' + b",".join([b"[]"] * 20) + b"]}"
+        self.assertEqual(p.unpack_hello(raw)["a"], [[]] * 20)
 
     def test_length_limit_and_nul(self):
         pad = b'{"a":"' + b"x" * (p.HELLO_MAX_LEN - 8) + b'"}'

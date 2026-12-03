@@ -22,7 +22,12 @@
   {"name": "readback_pixels_short", "decoder": "readback", "payload_hex": "0200030000010201000a00140004000210eb10ebeb10eb1080805a", "expect": "reject"},
   {"name": "readback_pixels_long", "decoder": "readback", "payload_hex": "0200030000010201000a00140004000210eb10ebeb10eb1080805af000", "expect": "reject"},
   {"name": "readback_odd_width", "decoder": "readback", "payload_hex": "0200030000010201000a001400030002000000000000000000", "expect": "reject"},
-  {"name": "readback_zero_size", "decoder": "readback", "payload_hex": "0200030000010201000a001400000000", "expect": "reject"},
+  {"name": "readback_zero_size", "decoder": "readback", "payload_hex": "0200030000010201000a001400000002", "expect": "reject"},
+  {"name": "readback_zero_height", "decoder": "readback", "payload_hex": "0200030000010201000a001400020000", "expect": "reject"},
+  {"name": "readback_odd_height", "decoder": "readback", "payload_hex": "0200030000010201000a001400020003000000000000000000", "expect": "reject"},
+  {"name": "readback_bad_format_zero", "decoder": "readback", "payload_hex": "0200030000010200000a00140004000210eb10ebeb10eb1080805af0", "expect": "reject"},
+  {"name": "readback_odd_x", "decoder": "readback", "payload_hex": "0200030000010201000b00140004000210eb10ebeb10eb1080805af0", "expect": "reject"},
+  {"name": "readback_odd_y", "decoder": "readback", "payload_hex": "0200030000010201000a00150004000210eb10ebeb10eb1080805af0", "expect": "reject"},
   {"name": "readback_unknown_format", "decoder": "readback", "payload_hex": "0200030000010209000a00140004000210eb10ebeb10eb1080805af0", "expect": "reject"},
   {"name": "hello_depth_17", "decoder": "hello", "payload_hex": "7b2261223a5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d7d", "expect": "reject"},
   {"name": "hello_nul_byte", "decoder": "hello", "payload_hex": "7b2261223a2200227d", "expect": "reject"}

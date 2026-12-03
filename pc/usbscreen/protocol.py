@@ -152,7 +152,7 @@ def unpack_readback(payload):
     """回传的一块 → (epoch, seq, 像素格式, x, y, w, h, 像素)；不是回传返回 None。
 
     像素是 NV12：先 w×h 字节亮度，再 w×h/2 字节色度（Cb Cr 交替）。宽高必须是正偶数、不超过 READBACK_MAX_PIXELS，
-    像素字节数必须正好是 w×h×3/2，像素格式必须认识；否则抛 ProtocolError。
+    像素字节数必须正好是 w×h×3/2，像素格式必须认识；x、y 必须是偶数（NV12 色度按 2×2 对齐）；否则抛 ProtocolError。
     """
     if not payload:
         raise ProtocolError("测量结果为空")
@@ -164,6 +164,8 @@ def unpack_readback(payload):
     pixels = payload[_BLOCK.size:]
     if fmt not in (READBACK_NV12_VIDEO, READBACK_NV12_FULL):
         raise ProtocolError(f"回传的像素格式 {fmt} 不认识")
+    if x % 2 or y % 2:
+        raise ProtocolError(f"回传的起点 ({x}, {y}) 不是偶数")
     if w == 0 or h == 0 or w % 2 or h % 2 or w * h > READBACK_MAX_PIXELS or len(pixels) != w * h * 3 // 2:
         raise ProtocolError(f"回传的块大小不对：{w}x{h}，像素 {len(pixels)} 字节")
     return epoch, seq, fmt, x, y, w, h, pixels
