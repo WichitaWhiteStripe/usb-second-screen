@@ -44,8 +44,8 @@ class CommandTest(unittest.TestCase):
     def test_psnr_cmd_converts_reference_with_the_stream_matrix(self):
         cmd = offline.psnr_cmd("ff", "a.h264", "ref.mkv", 30, "bt601", True, "a.log")
         graph = cmd[cmd.index("-lavfi") + 1]
-        self.assertIn("[1:v]setpts=N/(30*TB),scale=out_color_matrix=bt601:out_range=full,format=yuv420p[ref]", graph)
-        self.assertTrue(graph.startswith("[0:v]setpts=N/(30*TB),setparams=colorspace=bt470bg:range=pc[enc];"), graph)
+        self.assertIn("[1:v]settb=1/30,setpts=N,scale=out_color_matrix=bt601:out_range=full,format=yuv420p[ref]", graph)
+        self.assertTrue(graph.startswith("[0:v]settb=1/30,setpts=N,setparams=colorspace=bt470bg:range=pc[enc];"), graph)
         self.assertTrue(graph.endswith("[enc][ref]psnr=stats_file=a.log"))
         self.assertIn("setparams=colorspace=bt709:range=tv[enc]",
                       offline.psnr_cmd("ff", "a.h264", "ref.mkv", 30, "bt709", False, "a.log")[-4])

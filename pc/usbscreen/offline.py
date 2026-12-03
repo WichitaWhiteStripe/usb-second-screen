@@ -56,8 +56,8 @@ def psnr_cmd(ffmpeg, encoded, ref, fps, matrix, full, stats_name):
 
     stats_name 是相对文件名（调用方把工作目录设到输出目录）：Windows 盘符里的冒号在滤镜参数里要转义，绕开它。
     """
-    graph = (f"[0:v]setpts=N/({fps}*TB),setparams=colorspace={_COLORSPACE[matrix]}:range={'pc' if full else 'tv'}[enc];"
-             f"[1:v]setpts=N/({fps}*TB),scale=out_color_matrix={matrix}:out_range={'full' if full else 'limited'},"
+    graph = (f"[0:v]settb=1/{fps},setpts=N,setparams=colorspace={_COLORSPACE[matrix]}:range={'pc' if full else 'tv'}[enc];"
+             f"[1:v]settb=1/{fps},setpts=N,scale=out_color_matrix={matrix}:out_range={'full' if full else 'limited'},"
              f"format=yuv420p[ref];[enc][ref]psnr=stats_file={stats_name}")
     return [ffmpeg, "-hide_banner", "-loglevel", "error", "-r", str(fps), "-i", encoded, "-i", ref,
             "-lavfi", graph, "-f", "null", "-"]
