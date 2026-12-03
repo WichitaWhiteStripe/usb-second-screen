@@ -9,9 +9,8 @@ from unittest import mock
 from usbscreen import __main__ as cli
 from usbscreen import measure_ui, offline, quality, video
 
-# 从 bin\ffmpeg.exe -h encoder=h264_amf 抄的选项名（本机 WSL 的 ffmpeg 没有 h264_amf，这份按 AMF 编码器的已知选项写，
-# 主控在 Windows 上核对一遍后可以收紧）；加新候选用到新选项，先到这里补。
-AMF_OPTIONS = {"-usage", "-profile:v", "-profile_level", "-quality", "-rc", "-b:v", "-maxrate", "-enforce_hrd",
+# 白名单核对过：与本机 bin\ffmpeg.exe（9.1）`-h encoder=h264_amf` 列出的选项一致（另含 -b:v 等通用选项）。
+AMF_OPTIONS = {"-usage", "-profile:v", "-quality", "-rc", "-b:v", "-maxrate", "-enforce_hrd",
                "-filler_data", "-vbaq", "-frame_skipping", "-qvbr_quality_level", "-max_au_size", "-preanalysis",
                "-coder", "-latency", "-async_depth", "-bf", "-g"}
 
