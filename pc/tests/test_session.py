@@ -16,7 +16,7 @@ CMD = [sys.executable, "-c",
        f"import sys,time;w=sys.stdout.buffer;w.write({SPS + PPS + IDR + P1 + P2!r});w.flush();time.sleep(600)"]
 
 
-def fake_hook(rect, on_move, stop, on_delay=None):
+def fake_hook(rect, on_move, stop, on_delay=None, on_cb_us=None):
     stop.wait()
 
 
@@ -83,6 +83,8 @@ class PcStatsTest(unittest.TestCase):
         logs = []
         s = session.Session(a, logs.append)
         s.on_hook_delay(2)
+        s.on_hook_delay(4294967000)  # 合成事件的异常时间戳，丢弃
+        s.on_hook_cb_us(35)
         s.send_frame(b"x" * 10)
         self.assertEqual(logs, [])  # 不满 1 秒不写
         s._stats_at -= 1.5
@@ -92,6 +94,7 @@ class PcStatsTest(unittest.TestCase):
         d = json.loads(logs[0][3:])
         self.assertEqual(d["bytes"], [10, 30])
         self.assertEqual(d["hook_ms"], [2])
+        self.assertEqual(d["hook_cb_us"], [35])
         self.assertEqual(len(d["send_ms"]), 2)
         self.assertEqual(len(read_msgs(b, 2)), 2)
         a.close(); b.close()
@@ -271,7 +274,7 @@ class CursorTest(unittest.TestCase):
         pc, ipad = socket.socketpair()
         logs = []
 
-        def hook(rect, on_move, stop, on_delay=None):
+        def hook(rect, on_move, stop, on_delay=None, on_cb_us=None):
             on_delay(3)
             on_move(0.1, 0.2, True)
             time.sleep(0.3)
@@ -291,7 +294,7 @@ class CursorTest(unittest.TestCase):
         pc, ipad = socket.socketpair()
         logs = []
 
-        def hook(rect, on_move, stop, on_delay=None):
+        def hook(rect, on_move, stop, on_delay=None, on_cb_us=None):
             raise OSError("安装鼠标钩子失败")
 
         t = threading.Thread(target=session.run_once, args=(pc, CMD, None, logs.append),

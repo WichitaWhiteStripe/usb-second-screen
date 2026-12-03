@@ -31,7 +31,12 @@ class Session:
 
     def on_hook_delay(self, ms):
         """在钩子线程里调用，绝不阻塞：系统产生鼠标事件到回调执行隔了多少毫秒。"""
-        self.stats.add("hook_ms", ms)
+        if ms <= 60000:  # 合成 SendInput 事件的时间戳取模后会出现约 4.29e9
+            self.stats.add("hook_ms", ms)
+
+    def on_hook_cb_us(self, us):
+        """在钩子线程里调用，绝不阻塞：回调自身（不含 CallNextHookEx）用了多少微秒。"""
+        self.stats.add("hook_cb_us", us)
 
     def send_frame(self, frame):
         t0 = time.perf_counter()
@@ -147,7 +152,7 @@ def run_once(sock, video_cmd, rect, log, *, hook=None, source_factory=VideoSourc
     src = s.src = source_factory(video_cmd)
     def run_hook():
         try:
-            hook(rect, s.on_move, s.stop, s.on_hook_delay)
+            hook(rect, s.on_move, s.stop, s.on_hook_delay, s.on_hook_cb_us)
         except Exception as e:
             log(f"鼠标钩子不可用，继续只推画面：{e!r}")
 

@@ -54,6 +54,25 @@ class SummarizeTest(unittest.TestCase):
         self.assertEqual((s["send_ms_p50"], s["send_ms_max"]), (1.0, 4.0))
         self.assertEqual((s["hook_n"], s["hook_ms_max"]), (3, 16))
 
+    def test_hook_cb_us_and_hook_ms_resolution_aware_stats(self):
+        lines = [
+            '10:00:01 PC {"hook_ms": [0, 0, 16, 15, 4294967000], "hook_cb_us": [10, 20, 30, 40, 1000]}',
+            '10:00:02 PC {"hook_ms": [0], "hook_cb_us": [50]}',
+        ]
+        s = measure.summarize_log(lines)
+        self.assertEqual(s["hook_n"], 5)  # 4294967000 被丢弃
+        self.assertEqual(s["hook_ms_max"], 16)
+        self.assertEqual(s["hook_ms_mean"], 31 / 5)
+        self.assertEqual(s["hook_ms_nonzero_share"], 2 / 5)
+        self.assertEqual((s["hook_cb_us_p50"], s["hook_cb_us_p99"], s["hook_cb_us_max"]), (30, 1000, 1000))
+        self.assertEqual(s["hook_cb_n"], 6)
+
+    def test_hook_stats_none_without_samples(self):
+        s = measure.summarize_log([])
+        self.assertIsNone(s["hook_ms_mean"])
+        self.assertIsNone(s["hook_ms_nonzero_share"])
+        self.assertIsNone(s["hook_cb_us_p99"])
+
     def test_empty_log(self):
         s = measure.summarize_log([])
         self.assertEqual(s["ipad_seconds"], 0)

@@ -13,7 +13,9 @@ user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, ctypes.c_void_p, ct
 user32.CallNextHookEx.restype = LRESULT
 user32.CallNextHookEx.argtypes = [ctypes.c_void_p, ctypes.c_int, wt.WPARAM, wt.LPARAM]
 kernel32.GetModuleHandleW.restype = ctypes.c_void_p
-kernel32.GetTickCount.restype = ctypes.c_ulong
+_tick_dll = ctypes.PyDLL("kernel32")  # PyDLL 调用不释放 GIL；windll 每次调用都要放掉再抢回，钩子线程会白等
+_tick_dll.GetTickCount.restype = ctypes.c_ulong
+_tick_dll.GetTickCount.argtypes = []
 WM_MOUSEMOVE, WM_QUIT, WH_MOUSE_LL, PM_NOREMOVE = 0x0200, 0x0012, 14, 0
 
 
@@ -62,11 +64,14 @@ def primary_size():
     return user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
 
 
-def run_hook(rect, on_move, stop, on_delay=None):
+def run_hook(rect, on_move, stop, on_delay=None, on_cb_us=None):
     """阻塞跑消息循环，stop 置位后返回。
 
-    on_delay（可选）每次鼠标移动回调一次，参数是「系统产生事件到本回调执行」的毫秒数
-    （钩子结构体里的时间戳与 GetTickCount 之差，精度 1 ms）。它和 on_move 一样在钩子线程里，必须不阻塞。
+    on_delay（可选）每次鼠标移动回调一次，参数是「系统产生事件到本回调入口」的毫秒数
+    （钩子结构体里的时间戳与 GetTickCount 之差；单位 ms，分辨率约 15.6 ms，只能看有没有明显排队）。
+    on_cb_us（可选）每次鼠标移动回调一次，参数是本回调自身耗时（微秒，perf_counter_ns 量，
+    含 on_move/on_delay，不含 CallNextHookEx），这才是拖慢系统鼠标的那一段。
+    两者和 on_move 一样在钩子线程里，必须不阻塞。
 
     on_move 在钩子线程里调用，必须不阻塞：回调超过 LowLevelHooksTimeout（默认约 300ms）
     Windows 会悄悄摘掉钩子，慢回调还会让全系统鼠标卡顿。调用方只存最新位置，由别的线程去发。
@@ -76,14 +81,20 @@ def run_hook(rect, on_move, stop, on_delay=None):
     @HOOKPROC  # proc 必须活到 UnhookWindowsHookEx（它是仍在运行的函数的局部变量）
     def proc(code, wparam, lparam):
         if code == 0 and wparam == WM_MOUSEMOVE:
+            t0 = time.perf_counter_ns()
             info = ctypes.cast(lparam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
             pt = info.pt
             try:
                 if on_delay is not None:
-                    on_delay((kernel32.GetTickCount() - info.time) & 0xFFFFFFFF)
+                    on_delay((_tick_dll.GetTickCount() - info.time) & 0xFFFFFFFF)
                 on_move(*normalize(pt.x, pt.y, rect))
             except Exception:
                 pass  # 发送失败由会话自己发现并结束，钩子不能抛异常
+            if on_cb_us is not None:
+                try:
+                    on_cb_us((time.perf_counter_ns() - t0) // 1000)
+                except Exception:
+                    pass
         return user32.CallNextHookEx(None, code, wparam, lparam)
 
     tid = kernel32.GetCurrentThreadId()

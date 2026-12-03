@@ -6,6 +6,9 @@ import re
 import statistics
 
 
+HOOK_MS_MAX_VALID = 60000  # 合成 SendInput 事件的时间戳取模后会出现约 4.29e9，丢掉
+
+
 def percentile(values, p):
     """最近秩法分位数，p 取 0~100；空列表返回 None。"""
     if not values:
@@ -70,7 +73,8 @@ def summarize_log(lines):
         return [d[key] for d in ipad if isinstance(d.get(key), (int, float))]
 
     fps, errs, avg, mx = col("decode_fps"), col("decode_errors"), col("decode_ms_avg"), col("decode_ms_max")
-    size, send, hook = pc.get("bytes", []), pc.get("send_ms", []), pc.get("hook_ms", [])
+    size, send, hook = pc.get("bytes", []), pc.get("send_ms", []), [v for v in pc.get("hook_ms", []) if v <= HOOK_MS_MAX_VALID]
+    cb = pc.get("hook_cb_us", [])
     return {
         "lines_read": read, "lines_bad": bad, "ipad_seconds": len(ipad),
         "fps_median": statistics.median(fps) if fps else None,
@@ -84,7 +88,11 @@ def summarize_log(lines):
         "bytes_p50": percentile(size, 50), "bytes_p95": percentile(size, 95), "bytes_max": max(size) if size else None,
         "send_ms_p50": percentile(send, 50), "send_ms_p99": percentile(send, 99),
         "send_ms_max": max(send) if send else None,
-        "hook_n": len(hook), "hook_ms_p99": percentile(hook, 99), "hook_ms_max": max(hook) if hook else None,
+        "hook_n": len(hook), "hook_ms_max": max(hook) if hook else None,
+        "hook_ms_mean": sum(hook) / len(hook) if hook else None,
+        "hook_ms_nonzero_share": sum(1 for v in hook if v > 0) / len(hook) if hook else None,
+        "hook_cb_n": len(cb), "hook_cb_us_p50": percentile(cb, 50), "hook_cb_us_p99": percentile(cb, 99),
+        "hook_cb_us_max": max(cb) if cb else None,
     }
 
 
@@ -96,8 +104,12 @@ LABELS = [
     ("slow20_seconds", "含 >20 ms 慢帧的秒数"), ("slow33_seconds", "含 >33 ms 慢帧的秒数"),
     ("frames", "电脑发出的帧数"), ("bytes_p50", "每帧字节 中位"), ("bytes_p95", "每帧字节 95%"),
     ("bytes_max", "每帧字节 最大"), ("send_ms_p50", "发送耗时 ms 中位"), ("send_ms_p99", "发送耗时 ms 99%"),
-    ("send_ms_max", "发送耗时 ms 最大"), ("hook_n", "钩子回调次数"), ("hook_ms_p99", "钩子回调延迟 ms 99%"),
-    ("hook_ms_max", "钩子回调延迟 ms 最大"),
+    ("send_ms_max", "发送耗时 ms 最大"), ("hook_n", "钩子回调次数"), 
+    ("hook_ms_max", "事件到回调入口延迟 ms 最大（分辨率约 15.6 ms）"),
+    ("hook_ms_mean", "事件到回调入口延迟 ms 平均（分辨率约 15.6 ms）"),
+    ("hook_ms_nonzero_share", "事件到回调入口延迟非零占比"),
+    ("hook_cb_n", "钩子回调自身耗时样本数"), ("hook_cb_us_p50", "钩子回调自身耗时 µs 中位"),
+    ("hook_cb_us_p99", "钩子回调自身耗时 µs 99%"), ("hook_cb_us_max", "钩子回调自身耗时 µs 最大"),
 ]
 
 
