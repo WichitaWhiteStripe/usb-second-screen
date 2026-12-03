@@ -74,9 +74,12 @@ class Session:
     def on_keyframe(self, payload):
         reason, code, epoch = protocol.unpack(protocol.KEYFRAME, payload)
         with self._lock:
-            current, sent, acked = self.epoch, self.bp.sent, self.bp.acked
+            current, sent, acked, cut = self.epoch, self.bp.sent, self.bp.acked, self._cut
         if epoch != current:
             self.log(f"忽略过期的完整帧请求：世代 {epoch}，当前 {current}")
+            return
+        if cut is not None:  # 这个世代已经被叫停：iPad 连着要几次也只重来一次、只存一份码流
+            self.log("iPad 要完整帧：已在重启，忽略")
             return
         self.log(f"iPad 要完整帧：reason={reason} code={code} 世代={epoch} 已发到 seq={sent} 已确认到 seq={acked}")
         if reason == protocol.KF_DECODE_ERROR:
@@ -99,7 +102,8 @@ class Session:
         if t_present and t_out is not None and local is not None:
             self.stats.add("out2present_ms", round((local - t_out) / 1000, 2))
         mark = self._mark
-        if t_present and mark is not None:
+        # 这一帧必须是起点之后才从编码器读出来的：恢复后旧世代迟到的回报不算「首帧显示」
+        if t_present and mark is not None and t_out is not None and t_out >= mark[1]:
             self._mark = None
             self.log(f"{mark[0]}：首帧显示 {(now - mark[1]) / 1000:.0f} ms（世代 {epoch} seq {seq}）")
 
@@ -114,9 +118,9 @@ class Session:
             inflight, thermal = st.get("inflight_max", 0), st.get("thermal", 0)
             if isinstance(inflight, int) and isinstance(thermal, int):
                 with self._lock:
-                    changed, fps = self.fps.on_stats(inflight, thermal, time.monotonic()), self.fps.fps
+                    changed, fps, epoch = self.fps.on_stats(inflight, thermal, time.monotonic()), self.fps.fps, self.epoch
                 if changed:
-                    self.cut(REFRESH, f"iPad 发热状态 {thermal}，帧率降到 {fps}")
+                    self.cut(REFRESH, f"iPad 发热状态 {thermal}，帧率降到 {fps}", epoch)
 
     def on_measure_result(self, payload):
         r = protocol.unpack_luma(payload)
@@ -134,9 +138,9 @@ class Session:
             self.log("PC " + json.dumps(d))
         backlog, self._backlog = self._backlog, False
         with self._lock:
-            changed, fps = self.fps.on_second(backlog, time.monotonic()), self.fps.fps
+            changed, fps, epoch = self.fps.on_second(backlog, time.monotonic()), self.fps.fps, self.epoch
         if changed:
-            self.cut(REFRESH, f"连续 5 分钟没有积压，帧率升回 {fps}")
+            self.cut(REFRESH, f"连续 5 分钟没有积压，帧率升回 {fps}", epoch)
         if self.probe is not None and self.probe.done:
             self.ctl.end("测量完成")
 
@@ -227,6 +231,8 @@ class Session:
             return None, 0
         with self._lock:
             self._src, self._vsock = src, vsock
+            if self._cut is None and self.ctl.stop.is_set():
+                self._cut = (PAUSE, "会话结束")  # 会话结束时的那次 cut 落在两个世代之间、被上面的清零抹掉了
             cut = self._cut
         slot = queue.SimpleQueue()  # 待发槽：正常情况下发送线程立刻取走，里面是空的
         sender = threading.Thread(target=self._send_loop, args=(epoch, vsock, slot), daemon=True)
@@ -302,6 +308,9 @@ class Session:
                     self.probe.on_frame(seq, t_out, len(msg))
         except (OSError, ValueError) as e:
             self.cut(REALIGN, f"画面连接发送失败：{e!r}", epoch)
+        except Exception as e:  # 程序自己的错（比如测量探针抛异常）：不能悄悄死掉发送线程，重开一个世代
+            self.log(f"画面发送线程出错：{e!r}")
+            self.cut(REFRESH, "画面发送线程出错", epoch)
         finally:
             self._blocked = False
 
@@ -381,6 +390,12 @@ def run_session(open_conn, video_cmd, rect, log, *, hook=None, source_factory=vi
                threading.Thread(target=run_hook, daemon=True)]
     for t in threads:
         t.start()
+
+    def cut_on_end():  # 画面线程可能正卡在读编码器的管道上（编码器不出帧），控制连接一结束就得把它叫醒
+        ctl.stop.wait()
+        s.cut(PAUSE, "会话结束")
+
+    threading.Thread(target=cut_on_end, daemon=True).start()
     try:
         age = hello.get("active_ms")
         s.mark("连接" if not isinstance(age, int) else f"连接（iPad 回到前台已 {age} ms）")

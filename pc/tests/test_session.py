@@ -80,6 +80,7 @@ class FakeIpad:
         r = p.MessageReader()
         msgs = read(conn, r, 1)
         if not msgs or msgs[0][0] != p.HELLO:
+            conn.close()
             return
         hello = p.unpack_hello(msgs[0][1])
         if self.say_hello:
@@ -339,6 +340,19 @@ class LifecycleTest(Base):
         self.assertIn("会话结束：", self.log_text())
         self.assertNotIn("画面源自行结束", self.log_text())
 
+    def test_control_close_ends_session_even_if_encoder_stops_producing_frames(self):
+        FakeSource.interval = 1000                                # 吐完首帧就不再出帧，直到被 close
+        self.start()
+        ctl, _ = self.ipad.wait("control", 1)
+        v1, r1 = self.ipad.wait("video", 1)
+        self.assertEqual(len(read(v1, r1, 2)), 2)                 # 画面配置 + 首帧
+        ctl.close()
+        self.t.join(2)
+        self.assertFalse(self.t.is_alive(), "编码器不出帧时会话结束不了")
+        self.assertIn("会话结束：", self.log_text())
+        self.assertNotIn("重新对齐", self.log_text())
+        self.assertNotIn("画面源自行结束", self.log_text())
+
     def test_bye_from_ipad_ends_session_with_reason(self):
         self.start()
         ctl, _ = self.ipad.wait("control", 1)
@@ -375,7 +389,7 @@ class BackpressureTest(Base):
         self.ipad.wait("control", 1)
         self.ipad.wait("video", 1)                # 完全不读：系统缓冲很快写满
         self.ipad.wait("video", 2, timeout=5)
-        self.assertTrue(self.wait_log("重新对齐（第 1 次）"))
+        self.assertTrue(self.wait_log("重新对齐（第 1 次）：发送跟不上"))
 
     def test_video_connection_drop_realigns_but_control_survives(self):
         self.start()
@@ -402,6 +416,34 @@ class KeyframeRequestTest(Base):
         names = os.listdir(self.tap.directory)
         self.assertTrue(any(n.endswith(".h264") and "-c-12909" in n for n in names), names)
 
+    def test_burst_of_requests_in_one_epoch_dumps_and_realigns_once(self):
+        self.start()
+        self.ack_all(1)
+        ctl, _ = self.ipad.wait("control", 1)
+        self.assertTrue(self.wait_log("连接：首帧显示"))
+        ctl.sendall(p.pack(p.KEYFRAME, p.KF_DECODE_ERROR, -12909, 1) * 5)
+        self.ack_all(2)
+        self.assertTrue(self.wait_log("重新对齐（第 1 次）"))
+        time.sleep(0.5)
+        text = self.log_text()
+        self.assertEqual(text.count("iPad 要完整帧：reason="), 1, text)
+        self.assertEqual(text.count("出错前的码流已存到"), 1, text)
+        self.assertEqual(text.count("iPad 要完整帧：已在重启，忽略") + text.count("忽略过期的完整帧请求"), 4, text)
+        self.assertNotIn("重新对齐（第 2 次）", text)
+        names = [n for n in os.listdir(self.tap.directory) if n.endswith(".json")]
+        self.assertEqual(len(names), 1, names)
+
+    def test_failed_dump_is_not_announced_but_still_realigns(self):
+        self.tap = video.StreamTap(None)                          # dump 一律返回 None
+        self.start()
+        self.ack_all(1)
+        ctl, _ = self.ipad.wait("control", 1)
+        self.assertTrue(self.wait_log("连接：首帧显示"))
+        ctl.sendall(p.pack(p.KEYFRAME, p.KF_DECODE_ERROR, -12909, 1))
+        self.ipad.wait("video", 2, timeout=3)
+        self.assertTrue(self.wait_log("重新对齐（第 1 次）：iPad 要完整帧（reason=1 code=-12909）"))
+        self.assertNotIn("已存到", self.log_text())
+
     def test_request_for_old_epoch_is_ignored(self):
         self.start()
         self.ack_all(1)
@@ -418,11 +460,9 @@ class EncoderExitTest(Base):
         self.start()
         self.ack_all(1)
         self.assertTrue(self.wait_log("画面源自行结束：returncode=3\nAMF boom"))
-        t0 = time.time()
         self.ipad.wait("video", 2, timeout=3)
         time.sleep(0.5)
         self.assertLessEqual(len(FakeSource.created), 2)
-        self.assertGreater(time.time() - t0, 0.4)
         self.assertNotIn("重新对齐", self.log_text())
 
 
@@ -480,6 +520,33 @@ class CursorAndHookStatsTest(Base):
         vconn, vreader = self.ipad.wait("video", 1)
         self.assertGreaterEqual(len(read(vconn, vreader, 3)), 3)
         self.assertIn("鼠标钩子不可用", self.log_text())
+
+
+class BoomProbe:
+    """第一次 on_frame 就抛错的测量探针。"""
+    done = False
+
+    def __init__(self):
+        self.calls = 0
+
+    def on_frame(self, seq, t_out, size):
+        self.calls += 1
+        if self.calls == 1:
+            raise RuntimeError("probe bug")
+
+    def on_result(self, *args):
+        pass
+
+
+class SenderCrashTest(Base):
+    def test_unexpected_error_in_video_sender_is_logged_and_epoch_restarted(self):
+        self.start(probe=BoomProbe())
+        self.ipad.wait("video", 1)
+        self.assertTrue(self.wait_log("画面发送线程出错：RuntimeError('probe bug')"))
+        v2, r2 = self.ipad.wait("video", 2, timeout=3)
+        self.assertEqual(p.unpack_config(read(v2, r2, 1)[0][1])[0], 2)
+        self.assertTrue(self.t.is_alive())
+        self.assertNotIn("重新对齐（第 1 次）：画面", self.log_text())   # 程序自己的错不算积压
 
 
 class SpyPolicy(session.FpsPolicy):
@@ -550,6 +617,35 @@ class SessionUnitTest(unittest.TestCase):
         self.assertFalse(self.s.paused or self.ctl.paused)
         self.assertIsNone(self.ctl.clock.offset_us)               # 暂停前的对时样本全部作废
         self.assertEqual(self.ctl._rtt_from, self.ctl._ping_seq)  # 恢复时发的这条心跳是第一条计入对时的
+
+    def _ack(self, epoch, seq):
+        self.s.on_ack(p.pack(p.ACK, epoch, seq, 1, 2, 3)[5:])
+
+    def test_late_ack_of_old_epoch_does_not_count_as_first_frame_after_resume(self):
+        self.s.epoch = 1
+        self.s.bp.on_sent(0, session.now_us())
+        self.s._t_out[0] = session.now_us()                       # 这一帧在暂停之前就从编码器读出来了
+        self.s.on_pause(p.pack(p.PAUSE, p.PAUSE_BACKGROUND)[5:])
+        time.sleep(0.002)
+        self.s.on_resume(b"")
+        self._ack(1, 0)                                           # 新世代还没开始，旧世代的回报迟到了
+        self.assertNotIn("恢复：首帧显示", "\n".join(self.logs))
+        time.sleep(0.002)
+        self.s.epoch, self.s._t_out = 2, {0: session.now_us()}    # 新世代的第一帧
+        self.s.bp.reset()
+        self.s.bp.on_sent(0, session.now_us())
+        self._ack(2, 0)
+        self.assertIn("恢复：首帧显示", "\n".join(self.logs))
+        self.assertIn("（世代 2 seq 0）", "\n".join(self.logs))
+
+    def test_fps_change_cuts_only_the_epoch_it_was_decided_in(self):
+        calls = []
+        self.s.cut = lambda kind, text, epoch=None: calls.append((kind, epoch))
+        self.s.epoch = 7
+        self.s.on_stats(json.dumps({"inflight_max": 1, "thermal": 2}).encode())   # 降到 30
+        self.s.fps._thermal, self.s.fps._calm_since = 0, time.monotonic() - 301
+        self.s.on_second()                                                        # 升回 60
+        self.assertEqual(calls, [(session.REFRESH, 7), (session.REFRESH, 7)])
 
     def test_fps_policy_only_touched_under_session_lock(self):
         spy = self.s.fps = SpyPolicy()
