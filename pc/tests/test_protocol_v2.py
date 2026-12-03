@@ -41,12 +41,14 @@ def build(name, f):
         return p.pack_frame(f["epoch"], f["seq"], f["flags"], f["t_out"], [H(n) for n in f["nals"]], H(f["damage"]))
     if name.startswith("hello"):
         return p.pack_hello(f)
+    if name.startswith("readback"):
+        return p.pack_readback(f["epoch"], f["seq"], f["format"], f["x"], f["y"], f["w"], f["h"], H(f["pixels"]))
     raise KeyError(name)
 
 
 class VectorTest(unittest.TestCase):
     def test_every_vector_encodes_to_the_shared_bytes(self):
-        self.assertEqual(len(VECTORS), 22)
+        self.assertEqual(len(VECTORS), 24)
         for name, v in VECTORS.items():
             with self.subTest(name):
                 msg = build(name, v["fields"])
@@ -129,13 +131,13 @@ with open(os.path.join(ROOT, "shared", "protocol-v2-malformed.json"), encoding="
 DECODERS = {
     "ack": lambda b: p.unpack(p.ACK, b), "cursor": lambda b: p.unpack(p.CURSOR, b), "hello": p.unpack_hello,
     "bye": p.unpack_bye, "measure": p.unpack_measure, "luma": p.unpack_luma, "config": p.unpack_config,
-    "frame": p.unpack_frame, "reader": lambda b: p.MessageReader().feed(b),
+    "frame": p.unpack_frame, "reader": lambda b: p.MessageReader().feed(b), "readback": p.unpack_readback,
 }
 
 
 class SharedMalformedTest(unittest.TestCase):
     def test_every_shared_malformed_vector_is_rejected(self):
-        self.assertEqual(len(MALFORMED), 18)
+        self.assertEqual(len(MALFORMED), 27)
         for v in MALFORMED:
             with self.subTest(v["name"]), self.assertRaises(p.ProtocolError):
                 DECODERS[v["decoder"]](H(v["payload_hex"]))
@@ -170,6 +172,52 @@ class HardeningTest(unittest.TestCase):
     def test_hello_ipad_decodes_to_fields(self):
         for n in ("hello_ipad", "hello_video"):
             self.assertEqual(p.unpack_hello(H(VECTORS[n]["hex"])[5:]), VECTORS[n]["fields"])
+
+
+class ReadbackTest(unittest.TestCase):
+    def test_round_trip_matches_shared_vector(self):
+        v = VECTORS["readback"]
+        got = p.unpack_readback(H(v["hex"])[5:])
+        self.assertEqual(got, (3, 258, p.READBACK_NV12_VIDEO, 10, 20, 4, 2, H(v["fields"]["pixels"])))
+        self.assertEqual(p.pack_readback(*got).hex(), v["hex"])
+        corner = p.unpack_readback(H(VECTORS["readback_full_range_corner"]["hex"])[5:])
+        self.assertEqual(corner[:7], (0x8001, 0x80000001, p.READBACK_NV12_FULL, 2046, 1534, 2, 2))
+
+    def test_luma_result_is_not_a_readback_and_vice_versa(self):
+        self.assertIsNone(p.unpack_readback(H(VECTORS["luma"]["hex"])[5:]))
+        self.assertIsNone(p.unpack_luma(H(VECTORS["readback"]["hex"])[5:]))
+
+    def test_block_over_the_pixel_limit_is_rejected(self):
+        w, h = 1024, 258                                     # 264192 像素，超过 262144
+        with self.assertRaises(p.ProtocolError):
+            p.unpack_readback(p.pack_readback(1, 0, 1, 0, 0, w, h, bytes(w * h * 3 // 2))[5:])
+        w, h = 512, 512                                      # 正好 262144，可以
+        self.assertEqual(p.unpack_readback(p.pack_readback(1, 0, 1, 0, 0, w, h, bytes(w * h * 3 // 2))[5:])[5:7], (w, h))
+
+    def test_measure_request_for_a_block(self):
+        self.assertEqual(p.unpack_measure(p.pack_measure(p.MEASURE_READBACK, (10, 20, 300, 400))[5:]),
+                         (2, (10, 20, 300, 400)))
+
+
+class HelloLimitsTest(unittest.TestCase):
+    def test_depth_16_ok_17_rejected(self):
+        ok = b'{"a":' + b"[" * 15 + b"]" * 15 + b"}"
+        self.assertIn("a", p.unpack_hello(ok))
+        with self.assertRaises(p.ProtocolError):
+            p.unpack_hello(b'{"a":' + b"[" * 16 + b"]" * 16 + b"}")
+
+    def test_brackets_inside_strings_do_not_count(self):
+        raw = b'{"a":"' + b"[" * 40 + b'\\"[["}'
+        self.assertEqual(p.unpack_hello(raw)["a"], "[" * 40 + '"[[')
+
+    def test_length_limit_and_nul(self):
+        pad = b'{"a":"' + b"x" * (p.HELLO_MAX_LEN - 8) + b'"}'
+        self.assertEqual(len(pad), p.HELLO_MAX_LEN)
+        self.assertEqual(len(p.unpack_hello(pad)["a"]), p.HELLO_MAX_LEN - 8)
+        with self.assertRaises(p.ProtocolError):
+            p.unpack_hello(b'{"a":"' + b"x" * (p.HELLO_MAX_LEN - 7) + b'"}')
+        with self.assertRaises(p.ProtocolError):
+            p.unpack_hello(b'{"a":"\x00"}')
 
 
 if __name__ == "__main__":

@@ -16,7 +16,10 @@ ROLE_CONTROL, ROLE_VIDEO = "control", "video"
 KF_DECODE_ERROR, KF_SESSION_REBUILT, KF_NO_FRAMES = 1, 2, 3       # 「要完整帧」的原因
 PAUSE_BACKGROUND, PAUSE_LOCK, PAUSE_OTHER = 1, 2, 3               # 「暂停」的原因
 BYE_VERSION, BYE_REPLACED, BYE_BAD_SESSION, BYE_QUIT = 1, 2, 3, 4  # 「再见」的原因
-MEASURE_OFF, MEASURE_LUMA = 0, 1
+MEASURE_OFF, MEASURE_LUMA, MEASURE_READBACK = 0, 1, 2
+READBACK_NV12_VIDEO, READBACK_NV12_FULL = 1, 2  # 回传像素的格式：NV12，有限范围 / 全范围
+READBACK_MAX_PIXELS = 1 << 18                   # 一次回传的矩形最多这么多像素（NV12 约 393 KB）
+HELLO_MAX_LEN, HELLO_MAX_DEPTH = 65536, 16      # 握手内容的长度和嵌套上限，与 iPad 端 Wire.helloShapeOK 一致
 FLAG_IDR = 1  # 画面帧 flags 的位 0：完整帧
 
 _HEADER = struct.Struct(">BI")
@@ -29,6 +32,7 @@ _FIXED = {
     ACK: struct.Struct(">HIQQQ"),      # epoch, seq, t_recv, t_decoded, t_present
 }
 _LUMA = struct.Struct(">BHIBQQQ")      # mode=1, epoch, seq, luma, t_recv, t_decoded, t_present
+_BLOCK = struct.Struct(">BHIBHHHH")    # mode=2, epoch, seq, 像素格式, x, y, w, h；其后是像素
 _CONFIG = struct.Struct(">HHHBBB")     # epoch, width, height, fps, matrix, full_range
 _FRAME = struct.Struct(">HIBQH")       # epoch, seq, flags, t_out, damage_len
 _RECT = struct.Struct(">HHHH")
@@ -65,7 +69,33 @@ def _reject_constant(name):
     raise ProtocolError(f"握手里有不允许的数值 {name}")
 
 
+def _hello_shape_ok(payload):
+    """交给 JSON 解析器之前的预检：不超长、字符串之外的 [ { 嵌套不超过上限、不含 0x00。规则与 iPad 端相同。"""
+    if len(payload) > HELLO_MAX_LEN or b"\x00" in payload:
+        return False
+    depth, in_string, escaped = 0, False, False
+    for b in payload:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif b == 0x5C:
+                escaped = True
+            elif b == 0x22:
+                in_string = False
+        elif b == 0x22:
+            in_string = True
+        elif b in (0x5B, 0x7B):
+            depth += 1
+            if depth > HELLO_MAX_DEPTH:
+                return False
+        elif b in (0x5D, 0x7D):
+            depth -= 1
+    return True
+
+
 def unpack_hello(payload):
+    if not _hello_shape_ok(payload):
+        raise ProtocolError("握手内容超长、嵌套过深或含 0x00")
     try:
         d = json.loads(payload.decode("utf-8"), parse_constant=_reject_constant)
     except (ValueError, RecursionError) as e:
@@ -112,6 +142,31 @@ def unpack_luma(payload):
     if len(payload) < _LUMA.size:
         raise ProtocolError("亮度探测结果太短")
     return _LUMA.unpack_from(payload)[1:]
+
+
+def pack_readback(epoch, seq, fmt, x, y, w, h, pixels):
+    return encode(MEASURE_RESULT, _BLOCK.pack(MEASURE_READBACK, epoch, seq, fmt, x, y, w, h) + pixels)
+
+
+def unpack_readback(payload):
+    """回传的一块 → (epoch, seq, 像素格式, x, y, w, h, 像素)；不是回传返回 None。
+
+    像素是 NV12：先 w×h 字节亮度，再 w×h/2 字节色度（Cb Cr 交替）。宽高必须是正偶数、不超过 READBACK_MAX_PIXELS，
+    像素字节数必须正好是 w×h×3/2，像素格式必须认识；否则抛 ProtocolError。
+    """
+    if not payload:
+        raise ProtocolError("测量结果为空")
+    if payload[0] != MEASURE_READBACK:
+        return None
+    if len(payload) < _BLOCK.size:
+        raise ProtocolError("回传的块头被截断")
+    _, epoch, seq, fmt, x, y, w, h = _BLOCK.unpack_from(payload)
+    pixels = payload[_BLOCK.size:]
+    if fmt not in (READBACK_NV12_VIDEO, READBACK_NV12_FULL):
+        raise ProtocolError(f"回传的像素格式 {fmt} 不认识")
+    if w == 0 or h == 0 or w % 2 or h % 2 or w * h > READBACK_MAX_PIXELS or len(pixels) != w * h * 3 // 2:
+        raise ProtocolError(f"回传的块大小不对：{w}x{h}，像素 {len(pixels)} 字节")
+    return epoch, seq, fmt, x, y, w, h, pixels
 
 
 def pack_config(epoch, width, height, fps, matrix, full_range, sps, pps):
