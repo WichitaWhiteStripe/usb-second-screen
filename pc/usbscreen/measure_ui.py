@@ -2,6 +2,7 @@
 import os
 import random
 import tempfile
+import threading
 import time
 
 BARS = [(255, 255, 255), (255, 255, 0), (0, 255, 255), (0, 255, 0),
@@ -155,12 +156,8 @@ def _timer_loop(tk, geoms):
     root.mainloop()
 
 
-def run_chart(virt, scale_percent):
-    """在虚拟屏上全屏显示测试图；按 Esc 或点一下窗口退出。
-
-    像素级精确依赖调用方先让进程进入每显示器 DPI 感知（cursor.monitor_rect 里设置），且须在创建 Tk 之前。
-    """
-    import tkinter as tk
+def _build_chart(tk, virt, scale_percent):
+    """在虚拟屏上建全屏无边框的测试图窗口，返回 (root, canvas)。"""
     left, top, right, bottom = virt
     w, h = right - left, bottom - top
     root = tk.Tk()
@@ -171,6 +168,7 @@ def run_chart(virt, scale_percent):
     img = tk.PhotoImage(file=path)
     os.remove(path)
     cv = tk.Canvas(root, width=w, height=h, highlightthickness=0, bg="white")
+    cv.image = img  # 留一个引用，不然图会被回收
     cv.pack()
     cv.create_image(0, 0, image=img, anchor="nw")
     y = chart_regions(w, h)["text"][1] + 20
@@ -187,9 +185,69 @@ def run_chart(virt, scale_percent):
     for word, color in CODE:
         item = cv.create_text(x, y, text=word, font=("Consolas", -px), fill=color, anchor="nw")
         x = cv.bbox(item)[2]
+    return root, cv
+
+
+def run_chart(virt, scale_percent):
+    """在虚拟屏上全屏显示测试图；按 Esc 或点一下窗口退出。
+
+    像素级精确依赖调用方先让进程进入每显示器 DPI 感知（cursor.monitor_rect 里设置），且须在创建 Tk 之前。
+    """
+    import tkinter as tk
+    root, _ = _build_chart(tk, virt, scale_percent)
     root.bind("<Escape>", lambda e: root.destroy())
     root.bind("<Button-1>", lambda e: root.destroy())
     root.focus_force()
+    root.mainloop()
+
+
+class Shaker:
+    """测量线程和窗口线程之间的开关：测量线程调 shake()，窗口线程每 16 ms 调一次 step()。"""
+
+    def __init__(self, now=time.monotonic):
+        self._now = now
+        self._want, self._still = threading.Event(), threading.Event()
+        self._still.set()
+        self.t_still = None
+        self.offset = 0
+
+    def shake(self, seconds, sleep=time.sleep):
+        """让画面晃 seconds 秒；返回停下并重画完成的时刻。在测量线程里调用。"""
+        self._still.clear()
+        self._want.set()
+        sleep(seconds)
+        self._want.clear()
+        self._still.wait(2)
+        return self.t_still if self.t_still is not None else self._now()
+
+    def step(self, move, redraw):
+        """窗口线程每个节拍调用：晃动时把画布内容横移（8、16、24、0 像素循环）；该停时移回原位、重画、记下时刻。"""
+        if self._want.is_set():
+            new = (self.offset + 8) % 32
+            move(new - self.offset)
+            self.offset = new
+        elif not self._still.is_set():
+            move(-self.offset)
+            self.offset = 0
+            redraw()
+            self.t_still = self._now()
+            self._still.set()
+
+
+def run_fidelity(virt, scale_percent, shaker, done):
+    """测试图窗口，按 shaker 的指示晃动和停下；done() 为真时关窗返回，按 Esc 也返回。必须在主线程里调用。"""
+    import tkinter as tk
+    root, cv = _build_chart(tk, virt, scale_percent)
+
+    def tick():
+        if done():
+            root.destroy()
+            return
+        shaker.step(lambda dx: cv.move("all", dx, 0), root.update_idletasks)
+        root.after(16, tick)
+
+    root.bind("<Escape>", lambda e: root.destroy())
+    root.after(16, tick)
     root.mainloop()
 
 

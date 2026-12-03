@@ -128,9 +128,18 @@ class Session:
                     self.log(f"iPad 发热状态 {thermal}：已经是 {fps} 帧，不再降帧率")
 
     def on_measure_result(self, payload):
-        r = protocol.unpack_luma(payload)
-        if r is not None and self.probe is not None and r[0] == self.epoch:
-            self.probe.on_result(*r[1:], self.ctl.clock.offset_us)
+        try:
+            r = protocol.unpack_luma(payload)
+            if r is not None:
+                if self.probe is not None and r[0] == self.epoch:
+                    self.probe.on_result(*r[1:], self.ctl.clock.offset_us)
+                return
+            block = protocol.unpack_readback(payload)
+        except protocol.ProtocolError as e:  # 测量回传是附带的：坏了只记日志，不能断开控制连接
+            self.log(f"iPad 的测量结果内容不合法，已忽略：{e}")
+            return
+        if block is not None and hasattr(self.probe, "on_block"):
+            self.probe.on_block(*block)
 
     def on_bye(self, payload):
         reason, text = protocol.unpack_bye(payload)
@@ -410,7 +419,10 @@ def run_session(open_conn, video_cmd, rect, log, *, hook=None, source_factory=vi
         age = hello.get("active_ms")
         s.mark("连接" if not isinstance(age, int) else f"连接（iPad 回到前台已 {age} ms）")
         if probe is not None:
-            ctl.send(protocol.pack_measure(protocol.MEASURE_LUMA))
+            if hasattr(probe, "attach"):
+                probe.attach(ctl.send)       # 探针自己要往控制连接上发请求（回传一块）
+            if getattr(probe, "luma", True):
+                ctl.send(protocol.pack_measure(protocol.MEASURE_LUMA))
         s.video_loop()
     except OSError as e:
         ctl.end(f"控制连接发送失败：{e!r}")

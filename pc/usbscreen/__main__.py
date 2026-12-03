@@ -279,7 +279,7 @@ def main(argv=None):
     reconfigure_output()
     ap = argparse.ArgumentParser(prog="usbscreen")
     ap.add_argument("command", choices=["run", "probe", "measure", "summarize", "offline"])
-    ap.add_argument("arg", nargs="?", help="measure 后跟 timer、chart、latency 或 replay；summarize 后跟日志文件路径")
+    ap.add_argument("arg", nargs="?", help="measure 后跟 timer、chart、latency、fidelity 或 replay；summarize 后跟日志文件路径")
     ap.add_argument("--file", help="measure replay：要回放的 .h264 文件")
     ap.add_argument("--size", default="2048x1536", help="measure replay：文件的分辨率，如 2048x1536")
     ap.add_argument("--fps", type=int, default=30, help="measure replay：按多少帧每秒发")
@@ -336,7 +336,7 @@ def main(argv=None):
     mode = video.MODES[a.mode]
     if a.command == "probe":
         return probe_screens(a, mode, cursor, display)
-    if a.switch and a.command == "measure" and a.arg == "latency":
+    if a.switch and a.command == "measure" and a.arg in ("latency", "fidelity"):
         # 自己推画面的测量：先把虚拟屏切到这种模式的分辨率，窗口才能按它铺满
         try:
             if display.ensure_mode(mode.width, mode.height, log):
@@ -349,8 +349,8 @@ def main(argv=None):
         log(str(e))
         return 1
     if a.command == "measure":
-        if a.arg not in ("timer", "chart", "latency"):
-            ap.error("measure 后面要跟 timer、chart、latency 或 replay")
+        if a.arg not in ("timer", "chart", "latency", "fidelity"):
+            ap.error("measure 后面要跟 timer、chart、latency、fidelity 或 replay")
         from . import measure_ui
         if a.arg == "timer":
             measure_ui.run_timer(rect, cursor.primary_size())
@@ -358,6 +358,20 @@ def main(argv=None):
             scale = a.scale or display.scale_percent(rect) or 150
             log(f"测试图：{mode.width}x{mode.height}，缩放 {scale}%")
             measure_ui.run_chart(rect, scale)
+        elif a.arg == "fidelity":
+            from . import capture as screen_capture, fidelity
+            scale = a.scale or display.scale_percent(rect) or 150
+            pr = fidelity.FidelityProbe((mode.width, mode.height), screen_capture.grab, video.path_color(a.capture))
+            shaker, stop = measure_ui.Shaker(), threading.Event()
+            a.switch = False  # 上面已经切过了，supervise 线程不再切
+            t = threading.Thread(target=supervise, args=(a, rect, pr, stop), daemon=True)
+            t.start()
+            threading.Thread(target=pr.run, args=(rect, shaker.shake), daemon=True).start()
+            measure_ui.run_fidelity(rect, scale, shaker, lambda: pr.done or not t.is_alive())
+            stop.set()
+            t.join(5)
+            print(f"模式 {mode.name}，缩放 {scale}%", flush=True)
+            print(pr.report(), flush=True)
         else:
             from . import clock, measure, probe as probe_mod
             global _sink

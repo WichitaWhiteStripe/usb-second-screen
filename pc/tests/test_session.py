@@ -748,5 +748,66 @@ class ModeTest(Base):
         self.assertNotIn("不再降帧率", self.log_text())
 
 
+
+class BlockProbe:
+    """只要回传、不要亮度探测的探针（清晰度测量用的那种）。"""
+    luma, done = False, False
+
+    def __init__(self):
+        self.blocks, self.send, self.frames = [], None, 0
+
+    def attach(self, send):
+        self.send = send
+
+    def on_frame(self, seq, t_out, size):
+        self.frames += 1
+
+    def on_result(self, *args):
+        raise AssertionError("没开亮度探测，不该有亮度结果")
+
+    def on_block(self, *block):
+        self.blocks.append(block)
+
+
+class ReadbackTest(Base):
+    def wait_for(self, cond, timeout=3):
+        end = time.time() + timeout
+        while time.time() < end and not cond():
+            time.sleep(0.01)
+        return cond()
+
+    def test_probe_requests_a_block_and_gets_the_reply(self):
+        pr = BlockProbe()
+        self.start(probe=pr)
+        ctl, reader = self.ipad.wait("control", 1)
+        self.ack_all(1)
+        self.assertTrue(self.wait_for(lambda: pr.send is not None and pr.frames > 0))
+        pr.send(p.pack_measure(p.MEASURE_READBACK, (0, 0, 4, 2)))
+        msgs = read(ctl, reader, 1, only=(p.MEASURE,))
+        self.assertEqual([p.unpack_measure(m[1]) for m in msgs], [(p.MEASURE_READBACK, (0, 0, 4, 2))])  # 之前没发过亮度探测
+        ctl.sendall(p.pack_readback(1, 5, p.READBACK_NV12_VIDEO, 0, 0, 4, 2, bytes(range(12))))
+        self.assertTrue(self.wait_for(lambda: pr.blocks))
+        self.assertEqual(pr.blocks[0], (1, 5, p.READBACK_NV12_VIDEO, 0, 0, 4, 2, bytes(range(12))))
+
+    def test_malformed_block_is_logged_and_session_goes_on(self):
+        pr = BlockProbe()
+        self.start(probe=pr)
+        ctl, _ = self.ipad.wait("control", 1)
+        self.ack_all(1)
+        ctl.sendall(p.encode(p.MEASURE_RESULT, bytes([2, 0, 1])))
+        self.assertTrue(self.wait_log("内容不合法，已忽略"))
+        self.assertTrue(self.t.is_alive())
+        self.assertEqual(pr.blocks, [])
+
+    def test_block_without_a_block_probe_is_dropped(self):
+        self.start(probe=LatencyProbe(5))
+        ctl, _ = self.ipad.wait("control", 1)
+        self.ack_all(1)
+        ctl.sendall(p.pack_readback(1, 5, p.READBACK_NV12_VIDEO, 0, 0, 4, 2, bytes(12)))
+        ctl.sendall(p.encode(p.STATS, json.dumps({"decode_fps": 59}).encode()))
+        self.assertTrue(self.wait_log("iPad {'decode_fps': 59}"))    # 读线程还活着，后面的消息照常处理
+        self.assertTrue(self.t.is_alive())
+
+
 if __name__ == "__main__":
     unittest.main()
