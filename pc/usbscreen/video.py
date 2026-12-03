@@ -61,7 +61,7 @@ def file_filter(capture):
 
 
 def encode_args(bitrate_m=15, enc_args=None, capture=None):
-    """编码器那一段的命令行参数（从 -c:v 到 -f h264，不含输出），截屏和离线筛选共用。色彩标记跟着截屏路径走。"""
+    """编码器那一段的命令行参数（从 -c:v 到 -f h264，不含输出），截屏和离线筛选共用。色彩标记跟着截屏路径走。给了 enc_args 时整段替换码控参数（含 -usage），bitrate_m 不再生效。"""
     enc_args = ENC_ARGS if enc_args is None else enc_args
     if enc_args is None:
         enc_args = ["-usage", "ultralowlatency", "-rc", "cbr", "-b:v", f"{bitrate_m}M", "-maxrate", f"{bitrate_m + 5}M"]

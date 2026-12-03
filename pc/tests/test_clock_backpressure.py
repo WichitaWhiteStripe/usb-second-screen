@@ -192,5 +192,15 @@ class FpsPolicyTopTest(unittest.TestCase):
         self.assertEqual(f.fps, 60)
 
 
+    def test_top_45_goes_down_to_low_and_comes_back_to_45(self):
+        f = FpsPolicy(top=45)
+        self.assertTrue(f.on_stats(0, 2, 0.0))
+        self.assertEqual(f.fps, 30)
+        f.on_stats(0, 0, 1.0)
+        self.assertFalse(f.on_second(False, 200.0))
+        self.assertTrue(f.on_second(False, 301.0))
+        self.assertEqual(f.fps, 45)
+
+
 if __name__ == "__main__":
     unittest.main()
