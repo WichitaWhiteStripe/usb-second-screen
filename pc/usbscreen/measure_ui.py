@@ -1,0 +1,148 @@
+"""测量用的窗口：计时窗口（相机实拍用）和清晰度测试图。纯计算在模块顶层，tkinter 只在 run_* 里导入。"""
+import os
+import tempfile
+import time
+
+BARS = [(255, 255, 255), (255, 255, 0), (0, 255, 255), (0, 255, 0),
+        (255, 0, 255), (255, 0, 0), (0, 0, 255), (0, 0, 0)]
+
+
+def timer_geometries(virt, primary, w=640, h=260):
+    """返回 (笔记本屏上的窗口, 虚拟屏上的窗口)，各为 (x, y, 宽, 高)，两个窗口紧贴两屏交界。
+
+    virt 是虚拟屏的桌面矩形 (left, top, right, bottom)；primary 是主屏 (宽, 高)，主屏左上角在 (0, 0)。
+    """
+    left, top, right, bottom = virt
+    pw, ph = primary
+    if left >= pw:  # 虚拟屏在主屏右边
+        y = max(top, 0) + 40
+        return (pw - w, y, w, h), (left, y, w, h)
+    if right <= 0:  # 在左边
+        y = max(top, 0) + 40
+        return (0, y, w, h), (right - w, y, w, h)
+    x = max(left, 0) + 40
+    if top >= ph:  # 在下边
+        return (x, ph - h, w, h), (x, top, w, h)
+    return (x, 0, w, h), (x, bottom - h, w, h)  # 在上边
+
+
+def marquee_cell(elapsed_ms):
+    """走马灯第几格亮：每 1/60 秒走一格，60 格一圈。"""
+    return int(elapsed_ms * 60 // 1000) % 60
+
+
+def chart_regions(w, h):
+    """测试图各区域的矩形 (left, top, right, bottom)。"""
+    q, a, bar_top = h // 4, w // 4, h - h // 8
+    return {"hlines": (0, 0, a, q), "vlines": (a, 0, 2 * a, q), "checker": (2 * a, 0, 3 * a, q),
+            "text": (0, q, w, bar_top), "bars": (0, bar_top, w, h)}
+
+
+def chart_ppm(w, h):
+    """测试图的像素部分（二进制 PPM）：1 像素横线对、竖线对、棋盘格、8 条色条，其余留白给文字。"""
+    r = chart_regions(w, h)
+    q, a, bar_top = r["hlines"][3], r["hlines"][2], r["bars"][1]
+    black, white = b"\x00\x00\x00", b"\xff\xff\xff"
+    stripes = (black + white) * (a // 2 + 2)
+
+    def top_row(y):
+        odd = y % 2
+        return ((white if odd else black) * a + stripes[:3 * a]
+                + stripes[3 * odd:3 * odd + 3 * a] + white * (w - 3 * a))
+
+    rows = [top_row(0), top_row(1)]
+    bar_w = w // 8
+    bar_row = b"".join(bytes(c) * bar_w for c in BARS) + bytes(BARS[-1]) * (w - 8 * bar_w)
+    blank = white * w
+    out = [b"P6\n%d %d\n255\n" % (w, h)]
+    for y in range(h):
+        out.append(rows[y % 2] if y < q else bar_row if y >= bar_top else blank)
+    return b"".join(out)
+
+
+def text_px(points, scale_percent):
+    """Windows 缩放下，这么多磅的字实际是多少物理像素高。"""
+    return round(points * 96 / 72 * scale_percent / 100)
+
+
+SAMPLE = "The quick brown fox jumps over the lazy dog 0123456789 敏捷的棕色狐狸跳过懒狗"
+CODE = [("def ", "#0000ff"), ("split_frames", "#795e26"), ("(data: ", "#000000"), ("bytes", "#267f99"),
+        (") -> ", "#000000"), ("list", "#267f99"), (":  ", "#000000"), ("# 注释 comment", "#008000")]
+
+
+def _borderless(win, geom):
+    x, y, w, h = geom
+    win.overrideredirect(True)
+    win.attributes("-topmost", True)
+    win.geometry(f"{w}x{h}+{x}+{y}")
+
+
+def run_timer(virt, primary):
+    """两个窗口同一次回调里写同一个毫秒数和走马灯；按 Esc 退出。"""
+    import tkinter as tk
+    root = tk.Tk()
+    geoms = timer_geometries(virt, primary)
+    wins = [root, tk.Toplevel(root)]
+    labels, canvases = [], []
+    for win, geom in zip(wins, geoms):
+        _borderless(win, geom)
+        win.configure(bg="white")
+        lab = tk.Label(win, text="0", font=("Consolas", -140, "bold"), bg="white", fg="black", anchor="e")
+        lab.pack(fill="x")
+        cv = tk.Canvas(win, width=geom[2], height=60, bg="white", highlightthickness=0)
+        cv.pack()
+        cw = geom[2] // 60
+        cells = [cv.create_rectangle(i * cw, 5, (i + 1) * cw - 1, 55, fill="#dddddd", outline="") for i in range(60)]
+        labels.append(lab)
+        canvases.append((cv, cells))
+        win.bind("<Escape>", lambda e: root.destroy())
+    wins[0].focus_force()
+    t0 = time.perf_counter_ns()
+    last = [0]
+
+    def tick():
+        ms = (time.perf_counter_ns() - t0) // 1_000_000
+        cell = marquee_cell(ms)
+        for lab, (cv, cells) in zip(labels, canvases):
+            lab.configure(text=str(ms))
+            cv.itemconfigure(cells[last[0]], fill="#dddddd")
+            cv.itemconfigure(cells[cell], fill="black")
+        last[0] = cell
+        root.after(1, tick)
+
+    tick()
+    root.mainloop()
+
+
+def run_chart(virt, scale_percent):
+    """在虚拟屏上全屏显示测试图；按 Esc 退出。"""
+    import tkinter as tk
+    left, top, right, bottom = virt
+    w, h = right - left, bottom - top
+    root = tk.Tk()
+    _borderless(root, (left, top, w, h))
+    fd, path = tempfile.mkstemp(suffix=".ppm")
+    with os.fdopen(fd, "wb") as f:
+        f.write(chart_ppm(w, h))
+    img = tk.PhotoImage(file=path)
+    os.remove(path)
+    cv = tk.Canvas(root, width=w, height=h, highlightthickness=0, bg="white")
+    cv.pack()
+    cv.create_image(0, 0, image=img, anchor="nw")
+    y = chart_regions(w, h)["text"][1] + 20
+    for pt in (9, 10, 11, 12):
+        px = text_px(pt, scale_percent)
+        cv.create_text(20, y, text=f"{pt}pt  {SAMPLE}", font=("Segoe UI", -px), fill="black", anchor="nw")
+        y += px * 2
+    px = text_px(11, scale_percent)
+    for fg, bg in (("#ff0000", "#0000ff"), ("#00ff00", "#ff00ff")):
+        cv.create_rectangle(0, y, w, y + px * 2, fill=bg, outline="")
+        cv.create_text(20, y + px // 2, text=SAMPLE, font=("Segoe UI", -px), fill=fg, anchor="nw")
+        y += px * 2 + 10
+    x = 20
+    for word, color in CODE:
+        item = cv.create_text(x, y, text=word, font=("Consolas", -px), fill=color, anchor="nw")
+        x = cv.bbox(item)[2]
+    root.bind("<Escape>", lambda e: root.destroy())
+    root.focus_force()
+    root.mainloop()
