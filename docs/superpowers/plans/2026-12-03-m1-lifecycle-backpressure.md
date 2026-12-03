@@ -1945,7 +1945,7 @@ git commit -m "Handshake and control channel: heartbeat request/reply, clock syn
     - `世代 E：F 帧，启动到首帧 N ms`
     - `画面源自行结束：returncode=…`（只在没人叫停、ffmpeg 自己退出时写）
     - `会话结束：<原因>`
-    - `PC {json}`：键 `bytes`、`send_ms`、`unacked`、`out2present_ms`、`rtt_ms`、`hook_ms`
+    - `PC {json}`：键 `bytes`、`send_ms`、`unacked`、`out2present_ms`、`rtt_ms`、`hook_ms`、`hook_cb_us`
 
 设计要点（实施者照着代码写，不要自行改结构）：
 
@@ -2750,7 +2750,10 @@ def run_session(open_conn, video_cmd, rect, log, *, hook=None, source_factory=vi
 
     def run_hook():
         try:
-            hook(rect, ctl.on_move, ctl.stop, lambda ms: ctl.stats.add("hook_ms", ms))
+            # 第 4、5 个参数：事件到回调入口延迟（ms，丢掉 > 60000 的合成事件时间戳）、回调自身耗时（µs）
+            hook(rect, ctl.on_move, ctl.stop,
+                 lambda ms: ctl.stats.add("hook_ms", ms) if ms <= 60000 else None,
+                 lambda us: ctl.stats.add("hook_cb_us", us))
         except Exception as e:
             log(f"鼠标钩子不可用，继续只推画面：{e!r}")
 
@@ -3219,7 +3222,8 @@ def summarize_log(lines):
         return [d[key] for d in ipad if isinstance(d.get(key), (int, float))]
 
     fps, errs, avg, mx = col("decode_fps"), col("decode_errors"), col("decode_ms_avg"), col("decode_ms_max")
-    size, send, hook = pc.get("bytes", []), pc.get("send_ms", []), pc.get("hook_ms", [])
+    size, send, hook = pc.get("bytes", []), pc.get("send_ms", []), [v for v in pc.get("hook_ms", []) if v <= HOOK_MS_MAX_VALID]
+    cb = pc.get("hook_cb_us", [])
     rtt, o2p, unacked, events = pc.get("rtt_ms", []), pc.get("out2present_ms", []), pc.get("unacked", []), pc.get("events", [])
     t0, t1, t2, gap = col("ticks0"), col("ticks1"), col("ticks2p"), col("gap_max")
     ticks = sum(t0) + sum(t1) + sum(t2)
@@ -3252,7 +3256,11 @@ def summarize_log(lines):
         "bytes_p50": percentile(size, 50), "bytes_p95": percentile(size, 95), "bytes_max": max(size) if size else None,
         "send_ms_p50": percentile(send, 50), "send_ms_p99": percentile(send, 99),
         "send_ms_max": max(send) if send else None,
-        "hook_n": len(hook), "hook_ms_p99": percentile(hook, 99), "hook_ms_max": max(hook) if hook else None,
+        "hook_n": len(hook), "hook_ms_max": max(hook) if hook else None,
+        "hook_ms_mean": sum(hook) / len(hook) if hook else None,
+        "hook_ms_nonzero_share": sum(1 for v in hook if v > 0) / len(hook) if hook else None,
+        "hook_cb_n": len(cb), "hook_cb_us_p50": percentile(cb, 50), "hook_cb_us_p99": percentile(cb, 99),
+        "hook_cb_us_max": max(cb) if cb else None,
     }
 
 
@@ -3264,8 +3272,12 @@ LABELS = [
     ("slow20_seconds", "含 >20 ms 慢帧的秒数"), ("slow33_seconds", "含 >33 ms 慢帧的秒数"),
     ("frames", "电脑发出的帧数"), ("bytes_p50", "每帧字节 中位"), ("bytes_p95", "每帧字节 95%"),
     ("bytes_max", "每帧字节 最大"), ("send_ms_p50", "发送耗时 ms 中位"), ("send_ms_p99", "发送耗时 ms 99%"),
-    ("send_ms_max", "发送耗时 ms 最大"), ("hook_n", "钩子回调次数"), ("hook_ms_p99", "钩子回调延迟 ms 99%"),
-    ("hook_ms_max", "钩子回调延迟 ms 最大"),
+    ("send_ms_max", "发送耗时 ms 最大"), ("hook_n", "钩子回调次数"),
+    ("hook_ms_max", "事件到回调入口延迟 ms 最大（分辨率约 15.6 ms）"),
+    ("hook_ms_mean", "事件到回调入口延迟 ms 平均（分辨率约 15.6 ms）"),
+    ("hook_ms_nonzero_share", "事件到回调入口延迟非零占比"),
+    ("hook_cb_n", "钩子回调自身耗时样本数"), ("hook_cb_us_p50", "钩子回调自身耗时 µs 中位"),
+    ("hook_cb_us_p99", "钩子回调自身耗时 µs 99%"), ("hook_cb_us_max", "钩子回调自身耗时 µs 最大"),
     ("rtt_n", "心跳往返样本数"), ("rtt_ms_p50", "心跳往返 ms 中位"), ("rtt_ms_p99", "心跳往返 ms 99%"),
     ("rtt_ms_max", "心跳往返 ms 最大"),
     ("out2present_ms_p50", "编码输出→提交显示 ms 中位"), ("out2present_ms_p95", "编码输出→提交显示 ms 95%"),
@@ -5396,7 +5408,7 @@ Expected:
 - 「重新对齐次数」0，「iPad 要完整帧次数」0
 - 「心跳往返 ms 99%」≤ 5（样本数约 1800）
 - 「恰好一帧新画面的刷新周期占比」「出现 ≥3 个周期没有新帧的秒数」「编码输出→提交显示 ms」「光标带内延迟 ms」有数字（第一份，不设目标）
-- 「钩子回调延迟 ms 99%」「每帧字节 最大」和基线对比：每帧字节最大值应该明显变小（没有周期关键帧了）
+- 「钩子回调自身耗时 µs 99%」（`hook_cb_us`）≤ 2000；「每帧字节 最大」和基线对比：每帧字节最大值应该明显变小（没有周期关键帧了）
 
 任何一条不满足，先别下结论，按第 7 步查。
 
@@ -5468,7 +5480,7 @@ Run: `grep -n -E "iPad 要完整帧|出错前的码流|重新对齐" run-m1.log 
 | 每帧解码耗时中位 / 最长 | | | |
 | 含 >20 ms 慢帧的秒数（每 10 分钟） | | | |
 | 每帧字节数 最大 | | | 去掉了周期关键帧 |
-| 钩子回调延迟 99% | | | |
+| 钩子回调自身耗时 µs 99%（hook_cb_us，目标 ≤ 2000） | | | |
 | 电脑端占用 | | | |
 | 切回前台：鼠标 | | | |
 
