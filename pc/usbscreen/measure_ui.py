@@ -6,6 +6,7 @@ import time
 
 BARS = [(255, 255, 255), (255, 255, 0), (0, 255, 255), (0, 255, 0),
         (255, 0, 255), (255, 0, 0), (0, 0, 255), (0, 0, 0)]
+GRAYS = [32, 64, 96, 128, 160, 192, 224]  # 色条下面的灰阶行：核对范围和传递函数（纯色条只有 0 和 255，看不出灰阶偏没偏）
 
 
 def timer_geometries(virt, primary, w=640, h=260):
@@ -42,14 +43,15 @@ def marquee_mark(i):
 def chart_regions(w, h):
     """测试图各区域的矩形 (left, top, right, bottom)。"""
     q, a, bar_top = h // 4, w // 4, h - h // 8
+    gray_top = h - (h - bar_top) // 3
     return {"hlines": (0, 0, a, q), "vlines": (a, 0, 2 * a, q), "checker": (2 * a, 0, 3 * a, q),
-            "text": (0, q, w, bar_top), "bars": (0, bar_top, w, h)}
+            "text": (0, q, w, bar_top), "bars": (0, bar_top, w, gray_top), "grays": (0, gray_top, w, h)}
 
 
 def chart_ppm(w, h):
-    """测试图的像素部分（二进制 PPM）：1 像素横线对、竖线对、棋盘格、8 条色条，其余留白给文字。"""
+    """测试图的像素部分（二进制 PPM）：1 像素横线对、竖线对、棋盘格、8 条色条、色条下面 7 级灰阶，其余留白给文字。"""
     r = chart_regions(w, h)
-    q, a, bar_top = r["hlines"][3], r["hlines"][2], r["bars"][1]
+    q, a, bar_top, gray_top = r["hlines"][3], r["hlines"][2], r["bars"][1], r["grays"][1]
     black, white = b"\x00\x00\x00", b"\xff\xff\xff"
     stripes = (black + white) * (a // 2 + 2)
 
@@ -61,10 +63,12 @@ def chart_ppm(w, h):
     rows = [top_row(0), top_row(1)]
     bar_w = w // 8
     bar_row = b"".join(bytes(c) * bar_w for c in BARS) + bytes(BARS[-1]) * (w - 8 * bar_w)
+    gray_w = w // len(GRAYS)
+    gray_row = b"".join(bytes((g, g, g)) * gray_w for g in GRAYS) + bytes([GRAYS[-1]] * 3) * (w - len(GRAYS) * gray_w)
     blank = white * w
     out = [b"P6\n%d %d\n255\n" % (w, h)]
     for y in range(h):
-        out.append(rows[y % 2] if y < q else bar_row if y >= bar_top else blank)
+        out.append(rows[y % 2] if y < q else gray_row if y >= gray_top else bar_row if y >= bar_top else blank)
     return b"".join(out)
 
 
