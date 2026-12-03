@@ -39,6 +39,15 @@ def normalize(x, y, rect):
     return (x - left) / (right - left), (y - top) / (bottom - top), left <= x < right and top <= y < bottom
 
 
+def current_pos(rect):
+    """当前鼠标位置 -> 和 normalize 一样的 (x, y, 是否在矩形内)；系统不给位置时返回 None。"""
+    _dpi_aware()
+    pt = wt.POINT()
+    if not user32.GetCursorPos(ctypes.byref(pt)):
+        return None
+    return normalize(pt.x, pt.y, rect)
+
+
 def monitor_rect(width, height):
     _dpi_aware()
     found = []

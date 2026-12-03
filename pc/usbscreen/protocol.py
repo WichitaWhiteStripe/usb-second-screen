@@ -187,8 +187,3 @@ class MessageReader:
         if pos:
             del buf[:pos]  # 一次 feed 只挪一次内存
         return out
-
-
-def cursor_payload(x, y, visible):
-    """第 1 版的光标内容（没有时刻）。只有旧的 session.py 还在用；任务 6 换掉它时一并删除。"""
-    return struct.pack(">ffB", x, y, 1 if visible else 0)
