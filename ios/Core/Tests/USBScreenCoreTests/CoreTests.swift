@@ -38,8 +38,8 @@ final class VectorTests: XCTestCase {
     }
 
     func testAllVectorsPresent() {
-        XCTAssertEqual(list.count, 22)
-        XCTAssertEqual(vectors.count, 22)
+        XCTAssertEqual(list.count, 24)
+        XCTAssertEqual(vectors.count, 24)
     }
 
     func testHeader() {
@@ -129,8 +129,16 @@ final class VectorTests: XCTestCase {
             case .measure?:
                 let rect = (f["rect"] as? [NSNumber])?.map { $0.uint16Value }
                 XCTAssertEqual(Wire.parseMeasure(p), MeasureMsg(mode: num(f, "mode").uint8Value, rect: rect), name)
+            case .measureResult? where num(f, "mode").intValue == 2:
+                let m = ReadbackMsg(epoch: num(f, "epoch").uint16Value, seq: num(f, "seq").uint32Value,
+                                    format: num(f, "format").uint8Value, x: num(f, "x").uint16Value, y: num(f, "y").uint16Value,
+                                    w: num(f, "w").uint16Value, h: num(f, "h").uint16Value, pixels: hex(f["pixels"] as! String))
+                XCTAssertEqual(Wire.parseReadback(p), m, name)
+                XCTAssertEqual(Wire.readback(m), msg, name)
+                XCTAssertNil(Wire.parseLuma(p), name)
             case .measureResult?:
                 XCTAssertEqual(num(f, "mode").intValue, 1, name)
+                XCTAssertNil(Wire.parseReadback(p), name)
                 let m = LumaMsg(epoch: num(f, "epoch").uint16Value, seq: num(f, "seq").uint32Value, luma: num(f, "luma").uint8Value,
                                 tRecv: num(f, "t_recv").uint64Value, tDecoded: num(f, "t_decoded").uint64Value,
                                 tPresent: num(f, "t_present").uint64Value)
@@ -173,7 +181,7 @@ final class VectorTests: XCTestCase {
     /// shared/protocol-v2-malformed.json 的每一条都必须被拒绝（返回 nil），且不崩溃。
     func testEverySharedMalformedInputIsRejected() {
         let entries = sharedJSON("protocol-v2-malformed.json")
-        XCTAssertEqual(entries.count, 18)
+        XCTAssertEqual(entries.count, 32)
         for e in entries {
             let name = e["name"] as! String
             let decoder = e["decoder"] as! String
@@ -193,6 +201,7 @@ final class VectorTests: XCTestCase {
             case "bye": rejected = Wire.parseBye(p) == nil
             case "measure": rejected = Wire.parseMeasure(p) == nil
             case "luma": rejected = Wire.parseLuma(p) == nil
+            case "readback": rejected = Wire.parseReadback(p) == nil
             case "config": rejected = Wire.parseConfig(p) == nil
             case "frame": rejected = Wire.parseFrame(p) == nil
             case "reader": rejected = Wire.header(p.prefix(Wire.headerSize)) == nil  // 整段字节流，只看消息头
@@ -438,20 +447,40 @@ final class PacingStatsTests: XCTestCase {
         XCTAssertEqual(d["inflight_max"] as? Int, 4)
         // 这一秒没有样本：不输出 arrive_ms_* / cursor_ms_*，其余键照常
         let empty = s.take()
-        XCTAssertEqual(Set(empty.keys), ["ticks0", "ticks1", "ticks2p", "gap_max", "inflight_max"])
+        XCTAssertEqual(Set(empty.keys), ["ticks0", "ticks1", "ticks2p", "gap_max", "inflight_max", "ticks_step2"])
         XCTAssertEqual(empty["inflight_max"] as? Int, 0)
         // 两类样本各管各的：只有光标样本时只多出 cursor_ms_*
         s.cursorDelay(ms: 5)
         let cursorOnly = s.take()
         XCTAssertEqual(Set(cursorOnly.keys),
-                       ["ticks0", "ticks1", "ticks2p", "gap_max", "inflight_max", "cursor_ms_p50", "cursor_ms_p95", "cursor_ms_max"])
+                       ["ticks0", "ticks1", "ticks2p", "gap_max", "inflight_max", "ticks_step2",
+                        "cursor_ms_p50", "cursor_ms_p95", "cursor_ms_max"])
         XCTAssertEqual(cursorOnly["cursor_ms_max"] as? Double, 5)
         // 只有到达间隔时只多出 arrive_ms_*（上一帧到达时刻跨秒延续，所以一帧就有一个间隔）
         s.frameArrived(at: 1.183)
         let arriveOnly = s.take()
         XCTAssertEqual(Set(arriveOnly.keys),
-                       ["ticks0", "ticks1", "ticks2p", "gap_max", "inflight_max", "arrive_ms_p50", "arrive_ms_p95", "arrive_ms_max"])
+                       ["ticks0", "ticks1", "ticks2p", "gap_max", "inflight_max", "ticks_step2",
+                        "arrive_ms_p50", "arrive_ms_p95", "arrive_ms_max"])
         XCTAssertEqual(arriveOnly["arrive_ms_max"] as! Double, 100, accuracy: 0.01)
+    }
+
+    func testStep2CountsFramesExactlyTwoTicksApart() {
+        // 30 帧的理想节奏：有、无、有、无……第一帧之前没有参照，不算
+        var s = PacingStats()
+        for n in [1, 0, 1, 0, 1, 0, 1] { s.tick(newFrames: n) }
+        XCTAssertEqual(s.take()["ticks_step2"] as? Int, 3)
+        // 间隔跨秒延续：上一秒最后一个周期没有帧，这一秒第一个周期有帧，仍然是「隔 2 个周期」
+        s.tick(newFrames: 0); _ = s.take()
+        s.tick(newFrames: 1)
+        XCTAssertEqual(s.take()["ticks_step2"] as? Int, 1)
+        // 60 帧的节奏（每个周期一帧）、隔 3 个周期、一个周期两帧：都不算
+        var u = PacingStats()
+        for n in [1, 1, 1, 0, 0, 1, 0, 2, 0, 1] { u.tick(newFrames: n) }
+        let d = u.take()
+        XCTAssertEqual(d["ticks_step2"] as? Int, 1)   // 只有最后那个 1（它前面隔了一个空周期）
+        XCTAssertEqual(d["ticks1"] as? Int, 5)
+        XCTAssertEqual(s.take()["ticks_step2"] as? Int, 0)
     }
 
     func testPercentileNearestRank() {
@@ -460,5 +489,65 @@ final class PacingStatsTests: XCTestCase {
         XCTAssertEqual(PacingStats.percentile(v, 99), 99)
         XCTAssertEqual(PacingStats.percentile([7], 99), 7)
         XCTAssertEqual(PacingStats.percentile([], 50), 0)
+    }
+}
+
+final class ReadbackTests: XCTestCase {
+    func testClampAlignsToEvenAndStaysInside() {
+        XCTAssertEqual(Readback.clamp([10, 20, 300, 400], width: 2048, height: 1536), Readback.Rect(x: 10, y: 20, w: 300, h: 400))
+        XCTAssertEqual(Readback.clamp([11, 21, 301, 401], width: 2048, height: 1536), Readback.Rect(x: 10, y: 20, w: 300, h: 400))
+        // 伸出画面的部分裁掉
+        XCTAssertEqual(Readback.clamp([2040, 1530, 100, 100], width: 2048, height: 1536), Readback.Rect(x: 2040, y: 1530, w: 8, h: 6))
+        // 整屏宽的一条：2048×32 没超上限
+        XCTAssertEqual(Readback.clamp([0, 1424, 2048, 32], width: 2048, height: 1536), Readback.Rect(x: 0, y: 1424, w: 2048, h: 32))
+    }
+
+    /// 电脑端按矩形全等给回传配对：请求已是偶数且整个在画面内时，回的矩形必须和请求一模一样。
+    func testClampKeepsAlignedInsideRequestUnchanged() {
+        let requests: [[UInt16]] = [[0, 0, 2, 2], [10, 20, 300, 400], [0, 0, 512, 512], [0, 1424, 2048, 32],
+                                    [2046, 1534, 2, 2], [1536, 1024, 512, 512], [0, 0, 2048, 128]]
+        for q in requests {
+            let r = Readback.clamp(q, width: 2048, height: 1536)
+            XCTAssertEqual(r, Readback.Rect(x: Int(q[0]), y: Int(q[1]), w: Int(q[2]), h: Int(q[3])), "\(q)")
+        }
+    }
+
+    func testClampRejectsWhatCannotBeSent() {
+        XCTAssertNil(Readback.clamp([0, 0, 0, 10], width: 100, height: 100))          // 宽为 0
+        XCTAssertNil(Readback.clamp([0, 0, 1, 10], width: 100, height: 100))          // 取偶之后宽为 0
+        XCTAssertNil(Readback.clamp([100, 0, 10, 10], width: 100, height: 100))       // 起点在画面外
+        XCTAssertNil(Readback.clamp([0, 100, 10, 10], width: 100, height: 100))
+        XCTAssertNil(Readback.clamp([0, 0, 10], width: 100, height: 100))             // 不是 4 个数
+        XCTAssertNil(Readback.clamp([0, 0, 1024, 258], width: 2048, height: 1536))    // 264192 像素，超过上限
+        XCTAssertNotNil(Readback.clamp([0, 0, 512, 512], width: 2048, height: 1536))  // 正好 262144
+        XCTAssertNil(Readback.clamp([0, 0, 65535, 65535], width: 2048, height: 1536)) // 收进画面后仍超上限
+    }
+
+    func testCopyNV12HonoursStrideAndOffsets() {
+        // 8×4 的画面，亮度每行 10 字节（后 2 字节是填充），色度每行 12 字节（后 4 字节是填充）
+        let width = 8, height = 4, lumaStride = 10, chromaStride = 12
+        var luma = [UInt8](repeating: 0xEE, count: lumaStride * height)
+        var chroma = [UInt8](repeating: 0xEE, count: chromaStride * height / 2)
+        for y in 0..<height { for x in 0..<width { luma[y * lumaStride + x] = UInt8(y * 16 + x) } }
+        for y in 0..<(height / 2) { for x in 0..<width { chroma[y * chromaStride + x] = UInt8(0x80 + y * 16 + x) } }
+        let rect = Readback.clamp([2, 2, 4, 2], width: width, height: height)!
+        let out = luma.withUnsafeBytes { l in
+            chroma.withUnsafeBytes { c in
+                Readback.copyNV12(luma: l.baseAddress!, lumaStride: lumaStride, chroma: c.baseAddress!, chromaStride: chromaStride, rect: rect)
+            }
+        }
+        // 亮度：第 2、3 行的第 2~5 列；色度：第 1 行（对应亮度第 2、3 行）的第 2~5 字节
+        XCTAssertEqual([UInt8](out), [0x22, 0x23, 0x24, 0x25, 0x32, 0x33, 0x34, 0x35, 0x92, 0x93, 0x94, 0x95])
+        XCTAssertEqual(out.count, rect.w * rect.h * 3 / 2)
+    }
+
+    func testReadbackMessageRoundTrip() {
+        let m = ReadbackMsg(epoch: 7, seq: 9, format: Readback.formatFullRange, x: 2, y: 4, w: 2, h: 2, pixels: Data([1, 2, 3, 4, 5, 6]))
+        let msg = Wire.readback(m)
+        XCTAssertEqual(Wire.header(msg.prefix(Wire.headerSize))?.type, Msg.measureResult.rawValue)
+        XCTAssertEqual(Wire.parseReadback(msg.dropFirst(Wire.headerSize)), m)
+        XCTAssertNil(Wire.parseReadback(msg.dropFirst(Wire.headerSize).dropLast(1)))
+        XCTAssertNil(Wire.parseReadback(Data()))
+        XCTAssertNil(Wire.parseReadback(Data([1, 0, 0])))   // 亮度探测结果不是回传
     }
 }

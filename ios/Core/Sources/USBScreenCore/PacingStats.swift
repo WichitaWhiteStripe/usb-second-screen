@@ -4,19 +4,28 @@ import Foundation
 struct PacingStats {
     private(set) var ticks0 = 0, ticks1 = 0, ticks2p = 0
     private(set) var gapMax = 0
+    private(set) var step2 = 0          // 恰好一帧、且距上一个有新帧的周期正好 2 个周期：30 帧模式下的「准点」帧
     private(set) var inflightMax = 0
     private var gap = 0                 // 当前连续没有新帧的周期数，跨秒延续
+    private var sinceFrame = 0          // 距上一个有新帧的周期过了几个周期，跨秒延续
     private var lastArrival: Double?    // 上一次解码回调的时刻（秒），跨秒延续
     private var arrivals: [Double] = [] // 解码回调间隔，毫秒
     private var cursor: [Double] = []   // 光标从钩子时刻到下一个刷新时刻，毫秒
 
     /// 每个刷新周期调用一次；newFrames 是上个周期以来新解出的帧数。
     mutating func tick(newFrames: Int) {
+        sinceFrame += 1
         if newFrames == 0 {
             ticks0 += 1; gap += 1; gapMax = max(gapMax, gap)
         } else {
             gap = 0
-            if newFrames == 1 { ticks1 += 1 } else { ticks2p += 1 }
+            if newFrames == 1 {
+                ticks1 += 1
+                if sinceFrame == 2 { step2 += 1 }
+            } else {
+                ticks2p += 1
+            }
+            sinceFrame = 0
         }
     }
 
@@ -43,7 +52,7 @@ struct PacingStats {
     /// 这一秒没有样本时不输出 arrive_ms_* / cursor_ms_* 这几个键（写 0 会被当成真实数值）。
     mutating func take() -> [String: Any] {
         var out: [String: Any] = [
-            "ticks0": ticks0, "ticks1": ticks1, "ticks2p": ticks2p, "gap_max": gapMax,
+            "ticks0": ticks0, "ticks1": ticks1, "ticks2p": ticks2p, "gap_max": gapMax, "ticks_step2": step2,
             "inflight_max": inflightMax,
         ]
         if let m = arrivals.max() {
@@ -57,7 +66,7 @@ struct PacingStats {
             out["cursor_ms_max"] = PacingStats.r2(m)
         }
         // gapMax 清零；跨秒还在继续的空档由下一次 tick 里的 max(gapMax, gap) 带上
-        ticks0 = 0; ticks1 = 0; ticks2p = 0; gapMax = 0; inflightMax = 0
+        ticks0 = 0; ticks1 = 0; ticks2p = 0; gapMax = 0; inflightMax = 0; step2 = 0
         arrivals.removeAll(); cursor.removeAll()
         return out
     }

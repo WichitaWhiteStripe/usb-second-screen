@@ -27,6 +27,12 @@ struct LumaMsg: Equatable {
     var epoch: UInt16; var seq: UInt32; var luma: UInt8
     var tRecv: UInt64; var tDecoded: UInt64; var tPresent: UInt64
 }
+/// 回传的一块像素（测量结果，mode 2）。pixels 是 NV12：先 w×h 字节亮度，再 w×h/2 字节色度。
+struct ReadbackMsg: Equatable {
+    var epoch: UInt16; var seq: UInt32; var format: UInt8
+    var x: UInt16; var y: UInt16; var w: UInt16; var h: UInt16
+    var pixels: Data
+}
 
 /// 按大端顺序读字段；越界时各方法返回 nil。
 struct ByteReader {
@@ -108,6 +114,12 @@ enum Wire {
     }
     static func luma(epoch: UInt16, seq: UInt32, luma: UInt8, tRecv: UInt64, tDecoded: UInt64, tPresent: UInt64) -> Data {
         var w = ByteWriter(); w.u8(1); w.u16(epoch); w.u32(seq); w.u8(luma); w.u64(tRecv); w.u64(tDecoded); w.u64(tPresent)
+        return message(.measureResult, w.data)
+    }
+    static func readback(_ m: ReadbackMsg) -> Data {
+        var w = ByteWriter(); w.u8(2); w.u16(m.epoch); w.u32(m.seq); w.u8(m.format)
+        w.u16(m.x); w.u16(m.y); w.u16(m.w); w.u16(m.h)
+        w.data.append(m.pixels)
         return message(.measureResult, w.data)
     }
     static func bye(reason: UInt8, text: String) -> Data {
@@ -233,6 +245,20 @@ enum Wire {
         guard let mode = r.u8(), mode == 1, let epoch = r.u16(), let seq = r.u32(), let luma = r.u8(),
               let a = r.u64(), let b = r.u64(), let c = r.u64() else { return nil }
         return LumaMsg(epoch: epoch, seq: seq, luma: luma, tRecv: a, tDecoded: b, tPresent: c)
+    }
+
+    /// 不是回传（mode != 2）、块头被截断、像素格式不认识、起点不是偶数、宽高不是正偶数、
+    /// 超过 Readback.maxPixels、像素字节数不是 w×h×3/2：都返回 nil。规则与电脑端 unpack_readback 相同。
+    static func parseReadback(_ p: Data) -> ReadbackMsg? {
+        var r = ByteReader(p)
+        guard let mode = r.u8(), mode == 2, let epoch = r.u16(), let seq = r.u32(), let format = r.u8(),
+              let x = r.u16(), let y = r.u16(), let w = r.u16(), let h = r.u16() else { return nil }
+        let pixels = r.rest()
+        let n = Int(w) * Int(h)
+        guard format == Readback.formatVideoRange || format == Readback.formatFullRange,
+              x % 2 == 0, y % 2 == 0,
+              w > 0, h > 0, w % 2 == 0, h % 2 == 0, n <= Readback.maxPixels, pixels.count == n * 3 / 2 else { return nil }
+        return ReadbackMsg(epoch: epoch, seq: seq, format: format, x: x, y: y, w: w, h: h, pixels: pixels)
     }
 
     /// 世代号是否比当前的新（u16 回绕按序号比较）。
