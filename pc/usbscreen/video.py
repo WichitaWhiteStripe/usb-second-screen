@@ -16,7 +16,7 @@ def ffmpeg_cmd(ffmpeg, output_idx, fps=60, bitrate_m=15):
     return [ffmpeg, "-hide_banner", "-loglevel", "error", "-fflags", "nobuffer",
             "-f", "lavfi", "-i", src,
             "-c:v", "h264_amf", "-usage", "ultralowlatency", "-rc", "cbr",
-            "-b:v", f"{bitrate_m}M", "-maxrate", f"{bitrate_m + 5}M", "-bf", "0", "-g", "600",
+            "-b:v", f"{bitrate_m}M", "-maxrate", f"{bitrate_m + 5}M", "-bf", "0", "-g", str(fps * 10),
             "-bsf:v", "dump_extra", "-flush_packets", "1", "-f", "h264", "pipe:1"]
 
 

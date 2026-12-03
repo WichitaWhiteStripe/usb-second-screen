@@ -3,3 +3,4 @@ bin/
 probe.h264
 probe_sw.h264
 run.log
+run-*.log
