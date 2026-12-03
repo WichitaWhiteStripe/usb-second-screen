@@ -275,6 +275,58 @@ final class VectorTests: XCTestCase {
         for name in ["hello", "hello_ipad", "hello_video"] { XCTAssertTrue(Wire.helloShapeOK(payload(name)), name) }
     }
 
+    /// 握手只认 UTF-8：含 0x00 的内容一律拒。UTF-16 / UTF-32 编码的合法 hello 也拒
+    /// （JSONSerialization 自己会识别这些编码，不拒的话按字节数的深度预检就被绕过了）。
+    func testHelloRejectsNulBytesAndNonUTF8Encodings() {
+        let text = String(decoding: payload("hello"), as: UTF8.self)
+        XCTAssertNotNil(Wire.parseHello(Data(text.utf8)))
+        let encodings: [String.Encoding] = [.utf16, .utf16LittleEndian, .utf16BigEndian,
+                                            .utf32, .utf32LittleEndian, .utf32BigEndian]
+        for enc in encodings {
+            let d = text.data(using: enc)!
+            XCTAssertTrue(d.contains(0), "\(enc)")
+            XCTAssertFalse(Wire.helloShapeOK(d), "\(enc)")
+            XCTAssertNil(Wire.parseHello(d), "\(enc)")
+        }
+        // UTF-16 写的 17 层嵌套：每个括号后面夹一个 0x00，同样被拒
+        let deep = String(repeating: "[", count: 17) + String(repeating: "]", count: 17)
+        XCTAssertFalse(Wire.helloShapeOK(deep.data(using: .utf16LittleEndian)!))
+        // UTF-8 内容里夹一个 0x00（字符串里外都算）
+        XCTAssertFalse(Wire.helloShapeOK(Data([0x7B, 0x22, 0x61, 0x00, 0x22, 0x3A, 0x31, 0x7D])))  // {"a\0":1}
+        XCTAssertFalse(Wire.helloShapeOK(Data([0x7B, 0x7D, 0x00])))                                // {}\0
+        XCTAssertNil(Wire.parseHello(Data([0x7B, 0x7D, 0x00])))
+    }
+
+    /// parseFrame 接受 0 个 NAL 和长度为 0 的 NAL；交给解码器之前用 dropEmptyNALs 去掉空的。
+    func testDropEmptyNALs() {
+        XCTAssertEqual(Wire.dropEmptyNALs(Data()), Data())
+        XCTAssertEqual(Wire.dropEmptyNALs(Data([0, 0, 0, 0])), Data())                    // 只有一个空 NAL
+        XCTAssertEqual(Wire.dropEmptyNALs(Data([0, 0, 0, 0, 0, 0, 0, 0])), Data())        // 两个空 NAL
+        let one = Data([0, 0, 0, 2, 0x65, 0x88])
+        XCTAssertEqual(Wire.dropEmptyNALs(one), one)                                      // 没有空的：原样
+        let two: [UInt8] = [0, 0, 0, 1, 0x41]
+        var mixed = Data([0, 0, 0, 0])          // 空、one、空、two、空
+        mixed.append(one); mixed.append(Data([0, 0, 0, 0])); mixed.append(Data(two)); mixed.append(Data([0, 0, 0, 0]))
+        var kept = one
+        kept.append(Data(two))
+        XCTAssertEqual(Wire.dropEmptyNALs(mixed), kept)
+        XCTAssertEqual(Wire.dropEmptyNALs(Data([0, 0, 0, 5, 1])), Data())                 // 长度对不上：空
+        // 切片（startIndex 不是 0）也对
+        var prefixed = Data([9, 9])
+        prefixed.append(mixed)
+        XCTAssertEqual(Wire.dropEmptyNALs(prefixed.dropFirst(2)), kept)
+        // 整条消息只有帧头、没有 NAL 的帧 parseFrame 接受，去空后为空
+        var w = ByteWriter(); w.u16(1); w.u32(0); w.u8(0); w.u64(0); w.u16(0)
+        let empty = Wire.parseFrame(w.data)
+        XCTAssertNotNil(empty)
+        XCTAssertTrue(Wire.dropEmptyNALs(empty!.nals).isEmpty)
+        // 帧头后面跟一个长度为 0 的 NAL：同样接受，去空后为空
+        w.u32(0)
+        let zero = Wire.parseFrame(w.data)
+        XCTAssertNotNil(zero)
+        XCTAssertTrue(Wire.dropEmptyNALs(zero!.nals).isEmpty)
+    }
+
     func testEpochOrderingWithWraparound() {
         XCTAssertTrue(Wire.isNewer(4, than: 3))
         XCTAssertFalse(Wire.isNewer(3, than: 3))

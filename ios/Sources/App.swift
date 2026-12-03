@@ -19,10 +19,11 @@ final class ViewController: UIViewController, ServerDelegate {
     private let videoLayer = AVSampleBufferDisplayLayer()
     private let dot = CALayer()
     private let status = UILabel()
+    private let sendQueue = DispatchQueue(label: "control.send")  // 所有发往电脑的消息都从这里发，主线程和解码线程不碰 socket
     private var lastStats = CACurrentMediaTime()
-    private let sendQueue = DispatchQueue(label: "stats.send")
+    private var videoSize = CGSize(width: 1600, height: 1200)  // 只在主线程读写
 
-    override var prefersStatusBarHidden: Bool { true }
+    override var prefersStatusBarHidden: Bool { return true }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -41,14 +42,14 @@ final class ViewController: UIViewController, ServerDelegate {
         status.textAlignment = .center
         status.text = "启动中"
         view.addSubview(status)
-        decoder.onFrame = { [weak self] image in self?.enqueue(image) }
-        decoder.onNeedKeyframe = { [weak self] in
+        decoder.onFrame = { [weak self] out in self?.decoded(out) }
+        decoder.onNeedKeyframe = { [weak self] reason, code, epoch in
             guard let self = self else { return }
-            self.sendQueue.async { self.server.send(type: .keyframe, payload: Data()) }
+            self.sendQueue.async { self.server.sendControl(Wire.keyframe(reason: reason, code: code, epoch: epoch)) }
         }
         server.delegate = self
         server.start()
-        let link = CADisplayLink(target: self, selector: #selector(tick))
+        let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
         link.add(to: .main, forMode: .common)
     }
 
@@ -59,53 +60,102 @@ final class ViewController: UIViewController, ServerDelegate {
     }
 
     /// 每秒把解码统计发回电脑写日志
-    @objc private func tick() {
-        let now = CACurrentMediaTime()
+    @objc private func tick(_ link: CADisplayLink) {
+        let now = link.timestamp
         guard now - lastStats >= 1 else { return }
         lastStats = now
         let s = decoder.takeStats()
-        let json = String(format: "{\"decode_fps\":%d,\"decode_errors\":%d,\"decode_ms_avg\":%.2f,\"decode_ms_max\":%.2f,\"dropped\":%d,\"last_error\":%d}", s.fps, s.errors, s.avgMs, s.maxMs, s.dropped, s.lastError)
-        sendQueue.async { [server] in server.send(type: .stats, payload: Data(json.utf8)) }
+        let fields: [String: Any] = [
+            "decode_fps": s.fps, "decode_errors": s.errors,
+            "decode_ms_avg": (s.avgMs * 100).rounded() / 100, "decode_ms_max": (s.maxMs * 100).rounded() / 100,
+            "dropped": s.dropped, "last_error": s.lastError, "inflight_max": s.inflightMax,
+        ]
+        sendQueue.async { [server] in server.sendControl(Wire.stats(fields)) }
     }
 
-    private func enqueue(_ image: CVImageBuffer) {
+    // MARK: 解码输出（VideoToolbox 的线程）
+
+    private func decoded(_ out: VideoDecoder.Output) {
         var fmt: CMVideoFormatDescription?
-        CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: image, formatDescriptionOut: &fmt)
-        guard let f = fmt else { return }
-        var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: .invalid, decodeTimeStamp: .invalid)
+        CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: out.image, formatDescriptionOut: &fmt)
         var sample: CMSampleBuffer?
-        CMSampleBufferCreateReadyWithImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: image, formatDescription: f,
-                                                 sampleTiming: &timing, sampleBufferOut: &sample)
-        guard let sb = sample else { return }
-        if let arr = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: true), CFArrayGetCount(arr) > 0 {
+        if let f = fmt {
+            var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: .invalid, decodeTimeStamp: .invalid)
+            CMSampleBufferCreateReadyWithImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: out.image, formatDescription: f,
+                                                     sampleTiming: &timing, sampleBufferOut: &sample)
+        }
+        if let sb = sample, let arr = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: true), CFArrayGetCount(arr) > 0 {
             let dict = unsafeBitCast(CFArrayGetValueAtIndex(arr, 0), to: CFMutableDictionary.self)
             CFDictionarySetValue(dict, Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
                                  Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
         }
+        let ready = sample
         DispatchQueue.main.async {
-            if self.videoLayer.status == .failed { self.videoLayer.flush() }
-            self.videoLayer.enqueue(sb)
+            var tPresent: UInt64 = 0  // 没显示的帧回报 0
+            if let sb = ready {
+                if self.videoLayer.status == .failed { self.videoLayer.flush() }
+                self.videoLayer.enqueue(sb)
+                tPresent = nowUs()
+            }
+            let ack = Wire.ack(epoch: out.epoch, seq: out.seq, tRecv: out.tRecv, tDecoded: out.tDecoded, tPresent: tPresent)
+            self.sendQueue.async { [server = self.server] in server.sendControl(ack) }
         }
     }
 
     // MARK: ServerDelegate（网络线程）
+
     func serverStateChanged(_ text: String) {
+        DispatchQueue.main.async { self.status.text = text; self.status.isHidden = text.isEmpty }
+    }
+
+    func serverHelloFields() -> [String: Any] {
+        var sys = utsname()
+        uname(&sys)
+        let model = withUnsafeBytes(of: &sys.machine) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
+        var fields: [String: Any] = ["model": model, "wifi_ip": "", "features": [String]()]
+        fields["build"] = Bundle.main.object(forInfoDictionaryKey: "USBBuild") as? String ?? "dev"
+        let read = {
+            let px = UIScreen.main.nativeBounds.size
+            fields["os"] = UIDevice.current.systemVersion
+            fields["screen"] = [Int(max(px.width, px.height)), Int(min(px.width, px.height))]
+            fields["refresh"] = UIScreen.main.maximumFramesPerSecond
+        }
+        if Thread.isMainThread { read() } else { DispatchQueue.main.sync(execute: read) }
+        return fields
+    }
+
+    func serverControlUp() { decoder.reset() }
+
+    func serverControlDown() {
+        decoder.reset()  // 先等在解码中的帧都交完（它们的入队排在下面这次清屏之前），清掉的画面才不会被迟到的帧补回来
         DispatchQueue.main.async {
-            self.status.text = text; self.status.isHidden = text.isEmpty
-            if text.hasPrefix("连接断开") { self.videoLayer.flushAndRemoveImage(); self.dot.isHidden = true }
+            self.videoLayer.flushAndRemoveImage()  // 断开时清掉旧画面
+            self.dot.isHidden = true
         }
     }
 
     /// 收到就画：坐标换算到视频实际显示区域（4:3 铺满时就是整个屏幕）
-    func serverCursor(x: Float, y: Float, visible: Bool) {
+    func serverCursor(_ c: CursorMsg) {
         DispatchQueue.main.async {
-            let r = AVMakeRect(aspectRatio: CGSize(width: 1600, height: 1200), insideRect: self.view.bounds)
+            let r = AVMakeRect(aspectRatio: self.videoSize, insideRect: self.view.bounds)
+            let p = CGPoint(x: r.minX + CGFloat(c.x) * r.width, y: r.minY + CGFloat(c.y) * r.height)
+            guard p.x.isFinite, p.y.isFinite else { return }  // 非有限数的位置交给图层会抛异常
             CATransaction.begin(); CATransaction.setDisableActions(true)
-            self.dot.isHidden = !visible
-            self.dot.position = CGPoint(x: r.minX + CGFloat(x) * r.width, y: r.minY + CGFloat(y) * r.height)
+            self.dot.isHidden = !c.visible
+            self.dot.position = p
             CATransaction.commit()
         }
     }
 
-    func serverVideo(_ data: Data) { decoder.decode(accessUnit: data) }
+    func serverMeasure(_ m: MeasureMsg) {}  // 亮度探测在下一个任务里接上
+
+    func serverConfig(_ c: ConfigMsg) {
+        decoder.configure(c)
+        DispatchQueue.main.async {
+            if c.width > 0, c.height > 0 { self.videoSize = CGSize(width: Int(c.width), height: Int(c.height)) }
+            self.videoLayer.flushAndRemoveImage()  // 新世代：旧画面不可靠，等这一世代的完整帧
+        }
+    }
+
+    func serverFrame(_ f: FrameMsg, tRecv: UInt64) { decoder.decode(f, tRecv: tRecv) }
 }

@@ -136,12 +136,15 @@ enum Wire {
     static let helloMaxDepth = 16
 
     /// 握手内容交给 JSONSerialization 之前的预检：长度不超过 helloMaxLength，
-    /// 字符串之外 [ 和 { 的嵌套不超过 helloMaxDepth 层。
+    /// 字符串之外 [ 和 { 的嵌套不超过 helloMaxDepth 层，且不含 0x00 字节。
     /// 这样拒绝超深嵌套不依赖系统解析器的行为（老系统上递归解析可能爆栈）。
+    /// 0x00：JSONSerialization 会自动识别 UTF-16 / UTF-32，那样的内容每个括号之间夹着 0x00，
+    /// 按字节数的深度检查就数不对；电脑端只认 UTF-8，合法的 UTF-8 JSON 里也不会有 0x00。
     static func helloShapeOK(_ p: Data) -> Bool {
         if p.count > helloMaxLength { return false }
         var depth = 0, inString = false, escaped = false
         for b in p {
+            if b == 0 { return false }
             if inString {
                 if escaped { escaped = false }
                 else if b == 0x5C { escaped = true }       // 反斜杠：下一个字节不算引号
@@ -198,6 +201,19 @@ enum Wire {
         }
         return FrameMsg(epoch: epoch, seq: seq, flags: flags, tOut: tOut, damage: damage, nals: nals)
     }
+    /// 去掉长度为 0 的 NAL。参数是 parseFrame 验过的 nals（带 4 字节长度前缀）；
+    /// 一个非空 NAL 都没有时返回空 Data，调用方跳过这帧、不交给解码器。格式不对也返回空。
+    static func dropEmptyNALs(_ nals: Data) -> Data {
+        var out = Data(), r = ByteReader(nals), sawEmpty = false
+        while r.remaining > 0 {
+            guard let n = r.u32(), let body = r.bytes(Int(n)) else { return Data() }
+            if n == 0 { sawEmpty = true; continue }
+            var w = ByteWriter(); w.u32(n)
+            out.append(w.data); out.append(body)
+        }
+        return sawEmpty ? out : nals
+    }
+
     /// 再见：原因 u8 + UTF-8 文本（非法字节替换成 U+FFFD）。
     static func parseBye(_ p: Data) -> ByeMsg? {
         var r = ByteReader(p)

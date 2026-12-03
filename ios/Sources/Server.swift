@@ -1,37 +1,140 @@
 import Foundation
+import QuartzCore
 
-enum MsgType: UInt8 { case cursor = 1, ping = 2, video = 4, stats = 5, keyframe = 9 }
+/// 本端单调时钟的微秒数。和 CADisplayLink 的时间戳同一个时基。
+func nowUs() -> UInt64 { return UInt64(CACurrentMediaTime() * 1_000_000) }
 
 protocol ServerDelegate: AnyObject {
+    /// 状态文字（任意线程）；空串表示控制连接已建立
     func serverStateChanged(_ text: String)
-    func serverCursor(x: Float, y: Float, visible: Bool)
-    func serverVideo(_ data: Data)
+    /// 本端握手里除 protocol、role 之外的字段（任意线程）
+    func serverHelloFields() -> [String: Any]
+    /// 控制连接握手完成 / 结束（控制读线程）
+    func serverControlUp()
+    func serverControlDown()
+    func serverCursor(_ c: CursorMsg)
+    func serverMeasure(_ m: MeasureMsg)
+    /// 画面连接上的消息（画面读线程）
+    func serverConfig(_ c: ConfigMsg)
+    func serverFrame(_ f: FrameMsg, tRecv: UInt64)
 }
 
-final class Server {
-    static let port: UInt16 = 27100
-    weak var delegate: ServerDelegate?
-    private var clientFD: Int32 = -1
-    private let writeLock = NSLock()
+/// 一条连接：整条消息加锁发送，读线程独占接收。
+final class Connection {
+    let fd: Int32
+    private let lock = NSLock()
+    private var isOpen = true
 
-    func start() { Thread.detachNewThread { [weak self] in self?.acceptLoop() } }
+    init(fd: Int32) { self.fd = fd }
 
-    func send(type: MsgType, payload: Data) {
-        writeLock.lock(); defer { writeLock.unlock() }
-        guard clientFD >= 0 else { return }
-        var len = UInt32(payload.count).bigEndian
-        var packet = Data([type.rawValue]); packet.append(Data(bytes: &len, count: 4)); packet.append(payload)
-        packet.withUnsafeBytes { raw in
+    /// 发一条完整消息。超时且一个字节都没发出就丢掉这条；半截写入会让流错位，直接断开。
+    func send(_ message: Data) {
+        lock.lock(); defer { lock.unlock() }
+        guard isOpen else { return }
+        message.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             var off = 0
-            while off < packet.count {
-                let n = Darwin.send(clientFD, raw.baseAddress! + off, packet.count - off, 0)
+            while off < message.count {
+                let n = Darwin.send(fd, raw.baseAddress! + off, message.count - off, 0)
                 if n <= 0 {
-                    // 超时且一个字节都没发出：丢掉这条即可；半截写入会让流错位，必须断开连接
-                    if off > 0 || (errno != EAGAIN && errno != EWOULDBLOCK) { shutdown(clientFD, SHUT_RDWR) }
+                    if off > 0 || (errno != EAGAIN && errno != EWOULDBLOCK) { shutdown(fd, SHUT_RDWR) }
                     return
                 }
                 off += n
             }
+        }
+    }
+
+    /// 让读线程从 recv 里醒来并结束；真正的 close 由读线程在退出时做。
+    func shutdownNow() {
+        lock.lock(); defer { lock.unlock() }
+        if isOpen { shutdown(fd, SHUT_RDWR) }
+    }
+
+    func closeNow() {
+        lock.lock(); defer { lock.unlock() }
+        if isOpen { isOpen = false; close(fd) }
+    }
+
+    func setReceiveTimeout(seconds: Int) {
+        var tv = timeval(tv_sec: seconds, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    }
+
+    private func readExactly(_ count: Int) -> Data? {
+        var data = Data(count: count)
+        var off = 0
+        let ok = data.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) -> Bool in
+            while off < count {
+                let n = recv(fd, raw.baseAddress! + off, count - off, 0)
+                if n <= 0 { return false }
+                off += n
+            }
+            return true
+        }
+        return ok ? data : nil
+    }
+
+    /// 读一条完整消息；连接断开、接收超时、长度超过上限都返回 nil（调用方随即结束这条连接）。
+    func readMessage() -> (type: UInt8, payload: Data)? {
+        guard let h = readExactly(Wire.headerSize), let head = Wire.header(h), head.length <= Wire.maxLength else { return nil }
+        guard let p = head.length > 0 ? readExactly(head.length) : Data() else { return nil }
+        return (head.type, p)
+    }
+}
+
+/// 监听 27100。每条连接一个读线程，按握手里的 role 分成控制连接和画面连接；新会话顶掉旧会话。
+final class Server {
+    static let port: UInt16 = 27100
+    weak var delegate: ServerDelegate?
+
+    private let stateLock = NSLock()   // 保护下面五个
+    private var session: String?
+    private var control: Connection?
+    private var video: Connection?
+    private var clock = ClockSync()
+    private var pingSeq: UInt32 = 0
+    /// 画面消息的交付（serverConfig / serverFrame）和会话切换（serverControlUp / serverControlDown）互斥：
+    /// 会话一换，旧画面连接上还在路上的配置和帧就不再交给解码器（否则旧世代号会盖住新会话的世代 1）。
+    /// 加锁顺序：先 videoGate 再 stateLock。
+    private let videoGate = NSLock()
+
+    func start() {
+        Thread.detachNewThread { [weak self] in self?.acceptLoop() }
+        Thread.detachNewThread { [weak self] in self?.pingLoop() }
+    }
+
+    /// 在控制连接上发一条消息；控制连接不在时丢弃。会阻塞到发完或 200 ms 超时，不要在主线程调用。
+    func sendControl(_ message: Data) {
+        stateLock.lock(); let c = control; stateLock.unlock()
+        c?.send(message)
+    }
+
+    var hasControl: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return control != nil
+    }
+
+    var hasVideo: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return video != nil
+    }
+
+    /// 电脑时钟 − iPad 时钟（微秒）；还没对时返回 nil。
+    var clockOffsetUs: Int64? {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return clock.offsetUs
+    }
+
+    /// 心跳请求每秒一次，只在控制连接上；应答由对方发回，在 runControl 里处理。
+    private func pingLoop() {
+        while true {
+            usleep(1_000_000)
+            stateLock.lock()
+            let c = control
+            pingSeq &+= 1
+            let seq = pingSeq
+            stateLock.unlock()
+            c?.send(Wire.ping(seq: seq, t: nowUs()))
         }
     }
 
@@ -48,7 +151,7 @@ final class Server {
         let bound = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
         }
-        if bound != 0 || listen(fd, 1) != 0 { close(fd); return -1 }
+        if bound != 0 || listen(fd, 4) != 0 { close(fd); return -1 }
         return fd
     }
 
@@ -64,55 +167,144 @@ final class Server {
                     usleep(500_000)
                 }
             }
-            delegate?.serverStateChanged("等待电脑连接")
+            if !hasControl { delegate?.serverStateChanged("等待电脑连接") }
+            var failures = 0
             while true {
                 let fd = accept(listenFD, nil, nil)
                 if fd < 0 {
-                    if errno == EBADF || errno == ECONNABORTED || errno == EINVAL || errno == ENOTSOCK {
+                    failures += 1
+                    // 明确的失效错误，或者连续失败 10 次（约 1 秒）：重建监听
+                    if errno == EBADF || errno == ECONNABORTED || errno == EINVAL || errno == ENOTSOCK || failures >= 10 {
                         close(listenFD); listenFD = -1; break
                     }
                     usleep(100_000); continue
                 }
+                failures = 0
                 setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, socklen_t(MemoryLayout<Int32>.size))
                 setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
                 var tv = timeval(tv_sec: 0, tv_usec: 200_000)
                 setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-                writeLock.lock(); clientFD = fd; writeLock.unlock()
-                delegate?.serverStateChanged("")
-                readLoop(fd)
-                writeLock.lock(); close(fd); clientFD = -1; writeLock.unlock()
-                delegate?.serverStateChanged("连接断开，等待电脑重连")
+                let conn = Connection(fd: fd)
+                Thread.detachNewThread { [weak self] in
+                    self?.serve(conn)
+                    conn.closeNow()
+                }
             }
         }
     }
 
-    private func readExactly(_ fd: Int32, _ count: Int) -> Data? {
-        var data = Data(count: count)
-        var off = 0
-        let ok = data.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) -> Bool in
-            while off < count {
-                let n = recv(fd, raw.baseAddress! + off, count - off, 0)
-                if n <= 0 { return false }
-                off += n
-            }
-            return true
-        }
-        return ok ? data : nil
+    /// 握手阶段的提示。已有控制连接在用时不显示：别的连接握手失败不该盖在正常的画面上。
+    private func notice(_ text: String) {
+        if !hasControl { delegate?.serverStateChanged(text) }
     }
 
-    private func readLoop(_ fd: Int32) {
-        while true {
-            guard let h = readExactly(fd, 5) else { return }
-            let len = Int(UInt32(h[1]) << 24 | UInt32(h[2]) << 16 | UInt32(h[3]) << 8 | UInt32(h[4]))
-            guard len <= 16 * 1024 * 1024, let p = len > 0 ? readExactly(fd, len) : Data() else { return }
-            switch MsgType(rawValue: h[0]) {
-            case .cursor? where p.count >= 9:
-                func f(_ i: Int) -> Float { Float(bitPattern: p.dropFirst(i).prefix(4).reduce(0) { $0 << 8 | UInt32($1) }) }
-                delegate?.serverCursor(x: f(0), y: f(4), visible: p[p.startIndex + 8] != 0)
-            case .ping?: send(type: .ping, payload: p)
-            case .video?: delegate?.serverVideo(p)
-            default: break
+    /// 握手，然后按 role 进入对应的读循环；返回时这条连接已经结束。
+    private func serve(_ conn: Connection) {
+        conn.setReceiveTimeout(seconds: 1)  // 握手最多等 1 秒
+        guard let first = conn.readMessage() else { return }
+        guard first.type == Msg.hello.rawValue, let peer = Wire.parseHello(first.payload),
+              let role = peer["role"] as? String, let sid = peer["session"] as? String else {
+            // 第一条不是握手：电脑端是没有握手的旧版
+            notice("请更新电脑端")
+            return
+        }
+        var mine = delegate?.serverHelloFields() ?? [:]
+        mine["protocol"] = Wire.version
+        mine["role"] = role
+        conn.send(Wire.hello(mine))
+        let theirs = peer["protocol"] as? Int ?? 0
+        if theirs != Wire.version {
+            conn.send(Wire.bye(reason: 1, text: "协议版本不一致"))
+            notice(theirs < Wire.version ? "请更新电脑端" : "请更新 iPad App")
+            return
+        }
+        switch role {
+        case "control": runControl(conn, sid)
+        case "video": runVideo(conn, sid)
+        default: break  // 不认识的用途（比如以后的 tiles）：关掉
+        }
+    }
+
+    private func runControl(_ conn: Connection, _ sid: String) {
+        stateLock.lock()
+        let oldControl = control, oldVideo = video
+        session = sid; control = conn; video = nil
+        clock.reset()
+        stateLock.unlock()
+        // 新的顶掉旧的：旧会话的全部连接关掉
+        oldControl?.send(Wire.bye(reason: 2, text: "被新会话顶掉"))
+        oldControl?.shutdownNow()
+        oldVideo?.shutdownNow()
+        conn.setReceiveTimeout(seconds: 3)  // 3 秒内控制连接上没收到任何消息就判定断线
+        videoGate.lock()  // 等旧画面连接手上那条消息交付完；之后它的消息不再交付
+        delegate?.serverControlUp()
+        videoGate.unlock()
+        delegate?.serverStateChanged("")
+        loop: while let m = conn.readMessage() {
+            switch Msg(rawValue: m.type) {
+            case .ping?:
+                if let p = Wire.parsePing(m.payload) { conn.send(Wire.pong(seq: p.seq, t: p.t, tRx: nowUs())) }
+            case .pong?:  // 应答不引出任何东西
+                if let p = Wire.parsePong(m.payload) {
+                    let now = nowUs()
+                    stateLock.lock(); clock.onPong(tSend: p.t, tRxRemote: p.tRx, now: now); stateLock.unlock()
+                }
+            case .cursor?:
+                // 坐标不是有限数（NaN、无穷大）的光标消息丢弃：交给图层会抛异常
+                if let c = Wire.parseCursor(m.payload), c.x.isFinite, c.y.isFinite { delegate?.serverCursor(c) }
+            case .measure?:
+                if let me = Wire.parseMeasure(m.payload) { delegate?.serverMeasure(me) }
+            case .bye?:
+                break loop
+            default:
+                break  // 不认识的消息类型：跳过
             }
         }
+        stateLock.lock()
+        var orphan: Connection?
+        let stillMine = control === conn
+        if stillMine { control = nil; session = nil; orphan = video; video = nil }
+        stateLock.unlock()
+        orphan?.shutdownNow()  // 控制连接断：整个会话结束，画面连接一并关掉
+        if stillMine {
+            videoGate.lock()
+            delegate?.serverControlDown()
+            videoGate.unlock()
+            delegate?.serverStateChanged("连接断开，等待电脑重连")
+        }
+    }
+
+    private func runVideo(_ conn: Connection, _ sid: String) {
+        stateLock.lock()
+        let ok = session == sid && control != nil
+        let old = video
+        if ok { video = conn }
+        stateLock.unlock()
+        guard ok else {
+            conn.send(Wire.bye(reason: 3, text: "会话号对不上"))
+            return
+        }
+        old?.shutdownNow()
+        conn.setReceiveTimeout(seconds: 0)  // 画面连接不设接收超时：暂停和重新对齐之间本来就没有数据
+        while let m = conn.readMessage() {
+            let tRecv = nowUs()
+            videoGate.lock()
+            stateLock.lock(); let current = video === conn; stateLock.unlock()
+            if current {
+                switch Msg(rawValue: m.type) {
+                case .config?:
+                    if let c = Wire.parseConfig(m.payload) { delegate?.serverConfig(c) }
+                case .video?:
+                    if let f = Wire.parseFrame(m.payload) { delegate?.serverFrame(f, tRecv: tRecv) }
+                default:
+                    break
+                }
+            }
+            videoGate.unlock()
+            if !current { break }  // 已被新的画面连接或新会话取代
+        }
+        stateLock.lock()
+        if video === conn { video = nil }
+        stateLock.unlock()
     }
 }
