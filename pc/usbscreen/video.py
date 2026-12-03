@@ -72,6 +72,8 @@ class StreamTap:
 
     directory 为 None 时什么都不做。record=True 时另把当前世代的完整码流写到
     directory/epoch-current.h264（每个世代覆盖一次），写盘时改名为同名的 -full.h264，可以直接用 ffmpeg 解码验证。
+    record 模式下 dump 之后本世代剩余的帧不再记录（等下一个 start_epoch）。
+    磁盘操作失败（目录不可写、磁盘满）不向调用方抛：dump 返回 None，record 停止本世代记录，环形缓存照常。
     """
 
     KEEP_US = 2_000_000
@@ -93,12 +95,18 @@ class StreamTap:
             self._head = None
             self._close_file()
             if self.record:
-                os.makedirs(self.directory, exist_ok=True)
-                self._file = open(self._current(), "wb")
+                try:
+                    os.makedirs(self.directory, exist_ok=True)
+                    self._file = open(self._current(), "wb")
+                except OSError:
+                    self._file = None
 
     def _close_file(self):
         if self._file is not None:
-            self._file.close()
+            try:
+                self._file.close()
+            except OSError:
+                pass
             self._file = None
 
     def add(self, seq, t_out, au):
@@ -111,32 +119,54 @@ class StreamTap:
             while t_out - self._ring[0][1] > self.KEEP_US:
                 self._ring.popleft()
             if self._file is not None:
-                self._file.write(au)
+                try:
+                    self._file.write(au)
+                except OSError:
+                    self._close_file()
 
     def dump(self, tag):
-        """写盘，返回 .h264 文件路径；没有可写的内容返回 None。tag 进文件名（如 e3-s1234-c-12909）。"""
+        """写盘，返回 .h264 文件路径；没有可写的内容或写盘失败返回 None。tag 进文件名（如 e3-s1234-c-12909）。"""
         with self._lock:
             if self.directory is None or not self._ring:
                 return None
-            os.makedirs(self.directory, exist_ok=True)
             stem = os.path.join(self.directory, f"decode-error-{time.strftime('%Y%m%d-%H%M%S')}-{tag}")
-            frames = list(self._ring)
-            with open(stem + ".h264", "wb") as f:
-                if frames[0][2] is not self._head:
-                    f.write(self._head)
-                for _, _, au in frames:
-                    f.write(au)
-            with open(stem + ".json", "w", encoding="utf-8") as f:
-                json.dump({"note": "h264 文件 = 本世代第一帧 + 最近 2 秒的帧；frames 每项是 [seq, t_out 微秒, 字节数]",
-                           "frames": [[seq, t, len(au)] for seq, t, au in frames]}, f)
-            if self._file is not None:
-                self._close_file()
-                os.replace(self._current(), stem + "-full.h264")
-            old = sorted(glob.glob(os.path.join(self.directory, "decode-error-*.json")))[:-self.MAX_DUMPS]
-            for j in old:
-                for path in glob.glob(j[:-5] + "*"):
-                    os.remove(path)
+            try:
+                os.makedirs(self.directory, exist_ok=True)
+                frames = list(self._ring)
+                with open(stem + ".h264", "wb") as f:
+                    if frames[0][2] is not self._head:
+                        f.write(self._head)
+                    for _, _, au in frames:
+                        f.write(au)
+                with open(stem + ".json", "w", encoding="utf-8") as f:
+                    json.dump({"note": "h264 文件 = 本世代第一帧 + 最近 2 秒的帧；frames 每项是 [seq, t_out 微秒, 字节数]",
+                               "frames": [[seq, t, len(au)] for seq, t, au in frames]}, f)
+                if self._file is not None:
+                    self._close_file()
+                    os.replace(self._current(), stem + "-full.h264")
+            except OSError:
+                self._remove(stem)
+                return None
+            self._prune()
             return stem + ".h264"
+
+    @staticmethod
+    def _remove(stem):
+        for ext in (".h264", ".json", "-full.h264"):
+            try:
+                os.remove(stem + ext)
+            except OSError:
+                pass
+
+    def _prune(self):
+        def key(path):
+            try:
+                return os.path.getmtime(path), path
+            except OSError:
+                return 0, path
+        jsons = glob.glob(os.path.join(glob.escape(self.directory), "decode-error-*.json"))
+        for j in sorted(jsons, key=key)[:-self.MAX_DUMPS]:
+            self._remove(j[:-5])
 
     def close(self):
         with self._lock:

@@ -23,7 +23,8 @@ def nal_units(au):
     """把一帧（含起始码）拆成不带起始码的 NAL 列表；空 NAL 丢弃。"""
     codes = _find_start_codes(au)
     ends = [a for a, _ in codes[1:]] + [len(au)]
-    return [bytes(au[a + n:end]) for (a, n), end in zip(codes, ends) if end > a + n]
+    nals = (bytes(au[a + n:end]).rstrip(b"\x00") for (a, n), end in zip(codes, ends))  # 去掉 trailing_zero_8bits
+    return [nal for nal in nals if nal]
 
 
 def _nal_info(nal):
