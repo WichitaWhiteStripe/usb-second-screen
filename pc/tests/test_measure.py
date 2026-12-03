@@ -123,7 +123,7 @@ class SummarizeM1Test(unittest.TestCase):
         s = measure.summarize_log(M1_LOG.splitlines())
         self.assertEqual(s["ipad_seconds"], 2)
         self.assertEqual((s["rtt_n"], s["rtt_ms_p50"], s["rtt_ms_p99"], s["rtt_ms_max"]), (3, 1.1, 4.0, 4.0))
-        self.assertEqual((s["out2present_ms_p50"], s["out2present_ms_p95"]), (20.0, 30.0))
+        self.assertEqual((s["out2present_ms_p50"], s["out2present_ms_p95"], s["out2present_ms_p99"]), (20.0, 30.0, 30.0))
         self.assertEqual(s["unacked_max"], 7)
         self.assertEqual((s["realigns"], s["keyframe_requests"]), (1, 1))  # 「忽略重复的完整帧请求」那行不计
         self.assertEqual(s["one_frame_tick_ratio"], round(114 / 120, 4))
@@ -131,6 +131,10 @@ class SummarizeM1Test(unittest.TestCase):
         self.assertEqual((s["inflight_max"], s["thermal_max"]), (3, 1))
         self.assertEqual((s["cursor_ms_p50_median"], s["cursor_ms_p95_median"]), (10.0, 16.0))
         self.assertEqual(len(s["events"]), 5)
+
+    def test_stall_second_counts_gap_of_exactly_three(self):
+        lines = [f"10:00:0{i}.000 iPad {{'gap_max': {g}, 'ticks1': 60}}" for i, g in enumerate([2, 3, 4], 1)]
+        self.assertEqual(measure.summarize_log(lines)["stall_seconds"], 2)
 
     def test_events_are_listed_in_the_text(self):
         text = measure.format_summary(measure.summarize_log(M1_LOG.splitlines()))

@@ -54,6 +54,86 @@ class LatencyProbeTest(unittest.TestCase):
         self.assertEqual(pr.samples, [])
         self.assertIsNotNone(pr.on_result(31, 250, OFFSET + 600_000, OFFSET + 610_000, OFFSET + 620_000, OFFSET))
 
+    def test_same_seq_in_old_epoch_is_not_paired(self):
+        pr = LatencyProbe()
+        feed_frames(pr, flip_seq=31)                                    # 旧世代：seq 0..39，时刻 0..
+        base = 10_000_000
+        for i in range(40):                                            # 新世代：seq 重新从 0 编号
+            pr.on_frame(i, base + i * 16_667, 60000 if i == 5 else 900)
+        t_out = base + 5 * 16_667
+        pr.on_flip(t_out - 8_000, True)
+        s = pr.on_result(5, 200, t_out + 1_000 + OFFSET, t_out + 9_000 + OFFSET, t_out + 20_000 + OFFSET, OFFSET)
+        self.assertEqual(s["flip_to_out"], 8_000)
+        self.assertEqual(s["out_to_recv"], 1_000)
+        self.assertTrue(s["big_frame_agrees"])
+
+    def test_old_epoch_frame_is_not_found_after_reset(self):
+        pr = LatencyProbe()
+        feed_frames(pr, flip_seq=31)
+        pr.on_flip(500_000, True)
+        pr.on_frame(0, 10_000_000, 60000)                              # 新世代只有首帧；旧世代的 seq 31 不能再被找到
+        self.assertIsNone(pr.on_result(31, 250, OFFSET + 600_000, OFFSET + 610_000, OFFSET + 620_000, OFFSET))
+        self.assertEqual(pr.samples, [])
+
+    def test_flip_before_encoder_restart_is_dropped_as_cross_epoch(self):
+        pr = LatencyProbe(want=1)
+        feed_frames(pr, flip_seq=31)
+        pr.on_flip(600_000, True)
+        base = 10_000_000
+        for i in range(10):
+            pr.on_frame(i, base + i * 16_667, 900)
+        self.assertIsNone(pr.on_result(3, 250, OFFSET + base + 100_000, OFFSET + base + 110_000,
+                                       OFFSET + base + 120_000, OFFSET))
+        self.assertEqual(pr.samples, [])
+        self.assertFalse(pr.done)
+        self.assertIn("丢弃：时钟异常 0 条，跨世代 1 条", pr.report())
+
+    def test_clock_anomalies_are_dropped_and_counted(self):
+        pr = LatencyProbe(want=1)
+        feed_frames(pr, flip_seq=31)
+        t_out = 31 * 16_667
+        pr.on_flip(t_out - 12_000, True)
+        # iPad 的「收完」时刻比电脑输出时刻早 3 秒：对时错了
+        self.assertIsNone(pr.on_result(31, 200, t_out - 3_000_000 + OFFSET, t_out + 16_000 + OFFSET,
+                                       t_out + 30_000 + OFFSET, OFFSET))
+        self.assertEqual(pr.samples, [])
+        self.assertFalse(pr.done)
+        self.assertIn("丢弃：时钟异常 1 条，跨世代 0 条", pr.report())
+
+    def test_small_negative_segment_within_tolerance_is_kept(self):
+        pr = LatencyProbe()
+        feed_frames(pr, flip_seq=31)
+        t_out = 31 * 16_667
+        pr.on_flip(t_out - 12_000, True)
+        s = pr.on_result(31, 200, t_out - 1_500 + OFFSET, t_out + 16_000 + OFFSET, t_out + 30_000 + OFFSET, OFFSET)
+        self.assertEqual(s["out_to_recv"], -1_500)
+
+    def test_nearest_earlier_flip_of_same_direction_is_used(self):
+        pr = LatencyProbe()
+        feed_frames(pr, flip_seq=31)
+        t_out = 31 * 16_667
+        pr.on_flip(t_out - 100_000, True)
+        pr.on_flip(t_out - 50_000, False)
+        pr.on_flip(t_out - 12_000, True)
+        s = pr.on_result(31, 200, t_out + 2_000 + OFFSET, t_out + 16_000 + OFFSET, t_out + 30_000 + OFFSET, OFFSET)
+        self.assertEqual(s["flip_to_out"], 12_000)
+
+    def test_big_frame_must_come_after_the_flip(self):
+        pr = LatencyProbe()
+        feed_frames(pr, flip_seq=31)
+        pr.on_flip(31 * 16_667 + 5_000, True)                         # 翻转在大帧输出之后：大帧不算
+        s = pr.on_result(32, 250, OFFSET + 600_000, OFFSET + 610_000, OFFSET + 620_000, OFFSET)
+        self.assertFalse(s["big_frame_agrees"])
+
+    def test_epoch_first_frame_is_not_the_big_frame(self):
+        pr = LatencyProbe()
+        for i in range(40):
+            pr.on_frame(i, 10_000_000 + i * 16_667, 90000 if i == 0 else (60000 if i == 20 else 900))
+        pr.on_flip(10_000_000 - 1, True)                               # 翻转早于世代首帧；首帧是 IDR，不能算大帧
+        t_out = 10_000_000 + 20 * 16_667
+        s = pr.on_result(20, 200, t_out + OFFSET + 1, t_out + OFFSET + 2, t_out + OFFSET + 3, OFFSET)
+        self.assertTrue(s["big_frame_agrees"])
+
     def test_big_frame_disagreement_is_reported(self):
         pr = LatencyProbe()
         feed_frames(pr, flip_seq=31)
