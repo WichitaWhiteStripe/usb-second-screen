@@ -20,6 +20,13 @@ class TimerLayoutTest(unittest.TestCase):
         lap, virt = ui.timer_geometries((0, -1200, 1600, 0), (1920, 1080))
         self.assertEqual((lap, virt), ((40, 0, 640, 260), (40, -260, 640, 260)))
 
+    def test_virtual_is_only_display(self):
+        with self.assertRaisesRegex(ValueError, "笔记本屏和虚拟屏"):
+            ui.timer_geometries((0, 0, 1920, 1080), (1920, 1080))
+
+    def test_marquee_marks(self):
+        self.assertEqual([ui.marquee_mark(i) for i in (0, 1, 9, 10, 20, 59)], [2, 0, 0, 1, 1, 0])
+
     def test_marquee_advances_one_cell_per_60th_second(self):
         self.assertEqual(ui.marquee_cell(0), 0)
         self.assertEqual(ui.marquee_cell(16), 0)

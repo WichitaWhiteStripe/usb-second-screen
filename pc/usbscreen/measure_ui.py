@@ -14,6 +14,8 @@ def timer_geometries(virt, primary, w=640, h=260):
     """
     left, top, right, bottom = virt
     pw, ph = primary
+    if (left, top, right, bottom) == (0, 0, pw, ph):
+        raise ValueError("计时窗口需要笔记本屏和虚拟屏同时在用")
     if left >= pw:  # 虚拟屏在主屏右边
         y = max(top, 0) + 40
         return (pw - w, y, w, h), (left, y, w, h)
@@ -29,6 +31,11 @@ def timer_geometries(virt, primary, w=640, h=260):
 def marquee_cell(elapsed_ms):
     """走马灯第几格亮：每 1/60 秒走一格，60 格一圈。"""
     return int(elapsed_ms * 60 // 1000) % 60
+
+
+def marquee_mark(i):
+    """第 i 格下方刻度线的档位：0 号格最高(2)，每 10 格一条高线(1)，其余短线(0)，慢动作视频里方便数格。"""
+    return 2 if i == 0 else 1 if i % 10 == 0 else 0
 
 
 def chart_regions(w, h):
@@ -78,10 +85,29 @@ def _borderless(win, geom):
 
 
 def run_timer(virt, primary):
-    """两个窗口同一次回调里写同一个毫秒数和走马灯；按 Esc 退出。"""
+    """两个窗口同一次回调里写同一个毫秒数和走马灯；按 Esc 或点一下窗口退出。
+
+    像素级精确依赖调用方先让进程进入每显示器 DPI 感知（cursor.monitor_rect 里设置），且须在创建 Tk 之前。
+    Windows 上用 timeBeginPeriod(1) 把系统定时器精度提到 1 ms，退出时还原。
+    """
     import tkinter as tk
-    root = tk.Tk()
     geoms = timer_geometries(virt, primary)
+    winmm = None
+    try:
+        import ctypes
+        winmm = ctypes.windll.winmm
+        winmm.timeBeginPeriod(1)
+    except (ImportError, AttributeError, OSError):
+        winmm = None  # 非 Windows
+    try:
+        _timer_loop(tk, geoms)
+    finally:
+        if winmm is not None:
+            winmm.timeEndPeriod(1)
+
+
+def _timer_loop(tk, geoms):
+    root = tk.Tk()
     wins = [root, tk.Toplevel(root)]
     labels, canvases = [], []
     for win, geom in zip(wins, geoms):
@@ -89,16 +115,26 @@ def run_timer(virt, primary):
         win.configure(bg="white")
         lab = tk.Label(win, text="0", font=("Consolas", -140, "bold"), bg="white", fg="black", anchor="e")
         lab.pack(fill="x")
-        cv = tk.Canvas(win, width=geom[2], height=60, bg="white", highlightthickness=0)
+        cv = tk.Canvas(win, width=geom[2], height=80, bg="white", highlightthickness=0)
         cv.pack()
         cw = geom[2] // 60
         cells = [cv.create_rectangle(i * cw, 5, (i + 1) * cw - 1, 55, fill="#dddddd", outline="") for i in range(60)]
+        for i in range(60):  # 刻度线：0 号格最高，每 10 格一条高线
+            cv.create_line(i * cw + cw // 2, 57, i * cw + cw // 2, (62, 70, 78)[marquee_mark(i)], fill="black",
+                           width=3 if i == 0 else 1)
         labels.append(lab)
         canvases.append((cv, cells))
-        win.bind("<Escape>", lambda e: root.destroy())
+        win.bind("<Escape>", lambda e: quit_())
+        win.bind("<Button-1>", lambda e: quit_())
     wins[0].focus_force()
     t0 = time.perf_counter_ns()
     last = [0]
+    pending = [None]
+
+    def quit_():
+        if pending[0] is not None:
+            root.after_cancel(pending[0])
+        root.destroy()
 
     def tick():
         ms = (time.perf_counter_ns() - t0) // 1_000_000
@@ -108,14 +144,17 @@ def run_timer(virt, primary):
             cv.itemconfigure(cells[last[0]], fill="#dddddd")
             cv.itemconfigure(cells[cell], fill="black")
         last[0] = cell
-        root.after(1, tick)
+        pending[0] = root.after(1, tick)
 
     tick()
     root.mainloop()
 
 
 def run_chart(virt, scale_percent):
-    """在虚拟屏上全屏显示测试图；按 Esc 退出。"""
+    """在虚拟屏上全屏显示测试图；按 Esc 或点一下窗口退出。
+
+    像素级精确依赖调用方先让进程进入每显示器 DPI 感知（cursor.monitor_rect 里设置），且须在创建 Tk 之前。
+    """
     import tkinter as tk
     left, top, right, bottom = virt
     w, h = right - left, bottom - top
@@ -144,5 +183,6 @@ def run_chart(virt, scale_percent):
         item = cv.create_text(x, y, text=word, font=("Consolas", -px), fill=color, anchor="nw")
         x = cv.bbox(item)[2]
     root.bind("<Escape>", lambda e: root.destroy())
+    root.bind("<Button-1>", lambda e: root.destroy())
     root.focus_force()
     root.mainloop()
