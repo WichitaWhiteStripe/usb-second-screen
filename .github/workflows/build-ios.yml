@@ -1,9 +1,17 @@
 name: build-ios
 on:
   push:
-    paths: ["ios/**", ".github/workflows/build-ios.yml"]
+    paths: ["ios/**", "shared/**", ".github/workflows/build-ios.yml"]
   workflow_dispatch:
 jobs:
+  core-tests:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode_16.4.app && swift --version
+      - name: Core unit tests (no device, no simulator)
+        run: cd ios/Core && swift test
   build:
     runs-on: macos-15
     steps:

@@ -1,0 +1,58 @@
+import Foundation
+
+/// 显示节奏统计（规格 4.2）：每个刷新周期新解出几帧、解码回调的间隔、光标延迟。调用方自己加锁。
+struct PacingStats {
+    private(set) var ticks0 = 0, ticks1 = 0, ticks2p = 0
+    private(set) var gapMax = 0
+    private(set) var inflightMax = 0
+    private var gap = 0                 // 当前连续没有新帧的周期数，跨秒延续
+    private var lastArrival: Double?    // 上一次解码回调的时刻（秒），跨秒延续
+    private var arrivals: [Double] = [] // 解码回调间隔，毫秒
+    private var cursor: [Double] = []   // 光标从钩子时刻到下一个刷新时刻，毫秒
+
+    /// 每个刷新周期调用一次；newFrames 是上个周期以来新解出的帧数。
+    mutating func tick(newFrames: Int) {
+        if newFrames == 0 {
+            ticks0 += 1; gap += 1; gapMax = max(gapMax, gap)
+        } else {
+            gap = 0
+            if newFrames == 1 { ticks1 += 1 } else { ticks2p += 1 }
+        }
+    }
+
+    /// 每个解码回调调用一次，t 是秒。
+    mutating func frameArrived(at t: Double) {
+        if let last = lastArrival { arrivals.append((t - last) * 1000) }
+        lastArrival = t
+    }
+
+    mutating func cursorDelay(ms: Double) { cursor.append(ms) }
+    mutating func inflight(_ n: Int) { inflightMax = max(inflightMax, n) }
+
+    /// 最近秩法分位数，p 取 0~100；空数组返回 0。
+    static func percentile(_ values: [Double], _ p: Double) -> Double {
+        if values.isEmpty { return 0 }
+        let s = values.sorted()
+        let k = max(1, Int((p / 100 * Double(s.count)).rounded(.up)))
+        return s[min(k, s.count) - 1]
+    }
+
+    private static func r2(_ v: Double) -> Double { return (v * 100).rounded() / 100 }
+
+    /// 取走这一秒的统计（规格 9.6 的字段名）并清零；连续无新帧的计数和上一帧到达时刻不清。
+    mutating func take() -> [String: Any] {
+        let out: [String: Any] = [
+            "ticks0": ticks0, "ticks1": ticks1, "ticks2p": ticks2p, "gap_max": gapMax,
+            "arrive_ms_p50": PacingStats.r2(PacingStats.percentile(arrivals, 50)),
+            "arrive_ms_p95": PacingStats.r2(PacingStats.percentile(arrivals, 95)),
+            "arrive_ms_max": PacingStats.r2(arrivals.max() ?? 0),
+            "inflight_max": inflightMax,
+            "cursor_ms_p50": PacingStats.r2(PacingStats.percentile(cursor, 50)),
+            "cursor_ms_p95": PacingStats.r2(PacingStats.percentile(cursor, 95)),
+            "cursor_ms_max": PacingStats.r2(cursor.max() ?? 0),
+        ]
+        ticks0 = 0; ticks1 = 0; ticks2p = 0; gapMax = gap; inflightMax = 0
+        arrivals.removeAll(); cursor.removeAll()
+        return out
+    }
+}
