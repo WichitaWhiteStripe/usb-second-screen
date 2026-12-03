@@ -28,7 +28,7 @@ final class VideoDecoder {
     }
 
     private let decodeLock = NSLock()  // configure / decode / invalidate / reset 互斥（它们可能来自先后两条画面连接的读线程）
-    private var epoch: UInt16?
+    private var epoch: UInt16?         // 写：同时拿着 decodeLock 和 lock；读：拿着其中任意一把
     private var format: CMVideoFormatDescription?
     private var session: VTDecompressionSession?
 
@@ -53,7 +53,7 @@ final class VideoDecoder {
     func reset() {
         decodeLock.lock(); defer { decodeLock.unlock() }
         teardown()
-        epoch = nil
+        lock.lock(); epoch = nil; lock.unlock()
     }
 
     /// App 即将失去前台：主动丢掉解码会话（系统在后台会回收它，回来再用会报 -12903）。
@@ -77,9 +77,8 @@ final class VideoDecoder {
         decodeLock.lock(); defer { decodeLock.unlock() }
         if let e = epoch, !Wire.isNewer(c.epoch, than: e) { return }
         teardown()
-        epoch = c.epoch
         // 新世代：要完整帧的限频从头算。电脑端按世代去重，上个世代刚要过不该把这个世代的请求压掉
-        lock.lock(); lastGood = CACurrentMediaTime(); lastRequest = 0; lock.unlock()
+        lock.lock(); epoch = c.epoch; lastGood = CACurrentMediaTime(); lastRequest = 0; lock.unlock()
         var fmt: CMFormatDescription?
         let sps = c.sps, pps = c.pps
         // 空的参数集建不了会话（空 Data 也没有可取的地址）：按「会话建不起来」处理
@@ -186,10 +185,11 @@ final class VideoDecoder {
     }
 
     /// 每秒调用一次。active 为真（没暂停、画面连接在）时，连续 2 秒没有任何帧解码成功就要一次完整帧。
+    /// 在主线程调用，所以不拿 decodeLock（重建解码会话时它会被占住一阵），世代号从 lock 下读。
     func checkStall(active: Bool) {
         let now = CACurrentMediaTime()
-        decodeLock.lock(); let e = epoch; decodeLock.unlock()
         lock.lock()
+        let e = epoch
         if !active { lastGood = now }  // 暂停或没有画面连接的时间不算
         let due = active && e != nil && now - lastGood >= 2 && now - lastRequest >= 2
         if due { lastRequest = now }

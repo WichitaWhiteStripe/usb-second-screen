@@ -30,6 +30,8 @@ final class ViewController: UIViewController, ServerDelegate {
     // 以下只在主线程读写
     private var paused = false                // 不在前台（已发过「暂停」）
     private var awaitingFrame = false         // 已连上，但这一轮的第一帧还没显示
+    private var roundStarting = false         // 新会话或刚回到前台，首帧还没显示：这段不记节奏、不发统计
+    private var resumeWaitSince: Double?      // 等首帧、控制连接在、画面连接不在，这个状态从何时起（或上次重发「恢复」的时刻）
     private var lastStats = CACurrentMediaTime()
     private var videoSize = CGSize(width: 1600, height: 1200)
     private var lumaHigh: Bool?               // 亮度探测：上一帧在中点之上还是之下
@@ -123,6 +125,7 @@ final class ViewController: UIViewController, ServerDelegate {
         decoder.invalidate()
         videoLayer.flushAndRemoveImage()
         setAwaitingFrame(server.hasControl)
+        resumeWaitSince = nil
     }
 
     /// 回到前台：控制连接还在就说「恢复」；不在就等电脑连进来（握手里带上回到前台多久了）。
@@ -133,6 +136,8 @@ final class ViewController: UIViewController, ServerDelegate {
         activeLock.lock(); activeSince = now; activeLock.unlock()
         lumaHigh = nil
         lastStats = now
+        roundStarting = true                   // 到这一轮首帧显示之前不记节奏、不发统计
+        resumeWaitSince = nil
         resetPacing()                          // 新的一轮统计：暂停的时长不算进帧间隔
         _ = decoder.takeStats()                // 暂停期间攒下的解码计数不要
         decoder.checkStall(active: false)      // 「多久没解出帧」从现在算起
@@ -150,6 +155,13 @@ final class ViewController: UIViewController, ServerDelegate {
             if now - lastStats >= 1 { lastStats = now; decoder.checkStall(active: false) }
             return
         }
+        resendResumeIfStuck(now)
+        if roundStarting {
+            // 新会话或刚回到前台，首帧还没显示：等画面的这一段不是卡顿，不记节奏、不发统计；该要完整帧照要
+            statsLock.lock(); pendingCursor.removeAll(); statsLock.unlock()
+            if now - lastStats >= 1 { lastStats = now; decoder.checkStall(active: server.hasVideo) }
+            return
+        }
         let offset = server.clockOffsetUs
         // 这个周期的目标显示时刻（iPad 时钟，微秒）；不是有限数或超出范围时为 nil
         let target = Int64(exactly: (link.targetTimestamp * 1_000_000).rounded())
@@ -164,7 +176,8 @@ final class ViewController: UIViewController, ServerDelegate {
                 for t in pendingCursor {
                     guard let hook = Int64(exactly: t) else { continue }
                     let (d, o2) = pcTarget.subtractingReportingOverflow(hook)
-                    if !o2 { pacing.cursorDelay(ms: Double(d) / 1000) }
+                    // 超过 1 秒的不是带内延迟（对时还没稳，或消息在别处压了很久）：不要
+                    if !o2, d <= 1_000_000 { pacing.cursorDelay(ms: Double(d) / 1000) }
                 }
             }
         }
@@ -175,7 +188,18 @@ final class ViewController: UIViewController, ServerDelegate {
         sendStats()
     }
 
-    /// 每秒把解码和显示节奏统计发回电脑写日志（字段名见规格 9.6）。只在前台时调用。
+    /// 「恢复」只发一次，丢了（或电脑端没当回事）画面就一直不来：
+    /// 在等首帧、控制连接在、画面连接却不在的状态持续 2 秒，就重发一次，之后每 2 秒最多一次，
+    /// 直到画面连接出现或首帧显示。电脑端没在暂停时收到「恢复」会直接忽略。只在前台、主线程调用。
+    private func resendResumeIfStuck(_ now: Double) {
+        guard awaitingFrame, server.hasControl, !server.hasVideo else { resumeWaitSince = nil; return }
+        guard let since = resumeWaitSince else { resumeWaitSince = now; return }
+        guard now - since >= 2 else { return }
+        resumeWaitSince = now
+        sendQueue.async { [server] in server.sendControl(Wire.resume()) }
+    }
+
+    /// 每秒把解码和显示节奏统计发回电脑写日志（字段名见规格 9.6）。只在前台、这一轮首帧显示之后调用。
     private func sendStats() {
         decoder.checkStall(active: server.hasVideo)
         let s = decoder.takeStats()
@@ -221,6 +245,10 @@ final class ViewController: UIViewController, ServerDelegate {
                 self.videoLayer.enqueue(sb)
                 tPresent = nowUs()
                 if self.awaitingFrame { self.setAwaitingFrame(false) }
+                if self.roundStarting {  // 这一轮的首帧：从现在起照常记节奏、发统计
+                    self.roundStarting = false
+                    self.lastStats = CACurrentMediaTime()
+                }
             }
             var messages = [Wire.ack(epoch: out.epoch, seq: out.seq, tRecv: out.tRecv, tDecoded: out.tDecoded, tPresent: tPresent)]
             if let luma = out.luma {
@@ -277,6 +305,10 @@ final class ViewController: UIViewController, ServerDelegate {
             self.lumaHigh = nil
             self.videoLayer.flushAndRemoveImage()  // 被顶掉的旧会话留下的画面不留
             self.setAwaitingFrame(true)
+            self.roundStarting = true              // 首帧显示前不记节奏、不发统计
+            self.resumeWaitSince = nil
+            _ = self.decoder.takeStats()           // 上一个会话攒下的解码计数不要
+            self.lastStats = CACurrentMediaTime()
             // 电脑在 iPad 不在前台时连了进来：它不知道这边暂停着，补说一次
             if self.paused { self.sendQueue.async { [server = self.server] in server.sendControl(Wire.pause(reason: 1)) } }
         }
