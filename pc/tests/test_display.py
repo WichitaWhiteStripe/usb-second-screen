@@ -1,6 +1,7 @@
 import ctypes
 import sys
 import unittest
+from unittest import mock
 
 from usbscreen import display
 
@@ -27,8 +28,10 @@ class DecideTest(unittest.TestCase):
 class FakeUser32:
     """假的 user32：两台显示器，第二台是虚拟屏。记下 ChangeDisplaySettingsExW 的调用；真切成功就改当前模式。"""
 
-    def __init__(self, virtual=True, test_result=0, change_result=0, sticks=True):
-        self.devices = [["\\\\.\\DISPLAY1", "AMD Radeon (TM) Graphics", 0x5, (1920, 1080, 60), [(1920, 1080, 60)]]]
+    def __init__(self, virtual=True, test_result=0, change_result=0, sticks=True, real=True, unreadable=()):
+        self.devices = [["\\\\.\\DISPLAY1", "AMD Radeon (TM) Graphics", 0x5 if real else 0x4, (1920, 1080, 60),
+                         [(1920, 1080, 60)]]]
+        self.unreadable = set(unreadable)  # 这些设备读不到当前模式
         if virtual:
             self.devices.append(["\\\\.\\DISPLAY6", "Virtual Display Driver", 0x1, (1600, 1200, 60),
                                  [(1600, 1200, 60), (2048, 1536, 60), (2048, 1536, 60)]])
@@ -50,6 +53,8 @@ class FakeUser32:
         dev = next(d for d in self.devices if d[0] == name)
         dm = self._obj(ref)
         if j == -1:
+            if name in self.unreadable:
+                return 0
             dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency = dev[3]
             return 1
         if j >= len(dev[4]):
@@ -67,6 +72,7 @@ class FakeUser32:
         return self.change_result
 
 
+REAL = "\\\\.\\DISPLAY1"
 VIRT = "\\\\.\\DISPLAY6"
 FIELDS = 0x80000 | 0x100000 | 0x400000
 
@@ -83,8 +89,41 @@ class EnsureModeTest(unittest.TestCase):
         self.assertEqual(modes, {(1600, 1200, 60), (2048, 1536, 60)})
 
     def test_no_virtual_display_raises(self):
-        with self.assertRaises(RuntimeError):
+        with self.assertRaises(RuntimeError) as c:
             display.find_virtual(FakeUser32(virtual=False))
+        self.assertNotIn("--keep-display", str(c.exception))          # 找不到屏不是「切换失败」，不带这条提示
+
+    def test_display_whose_mode_cannot_be_read_is_listed_as_zero(self):
+        u = FakeUser32(unreadable=[REAL])
+        self.assertEqual(display.list_displays(u), [(REAL, "AMD Radeon (TM) Graphics", (0, 0, 0)),
+                                                    (VIRT, "Virtual Display Driver", (1600, 1200, 60))])
+        self.assertEqual(display.find_virtual(u)[:2], (VIRT, (1600, 1200, 60)))   # 别的屏读不到不耽误找虚拟屏
+
+    def test_two_virtual_displays_raise_and_name_both(self):
+        u = FakeUser32()
+        u.devices[2][2] = 0x1                                          # 第二块虚拟屏也接入了桌面
+        u.devices[2][3] = (1024, 768, 60)
+        with self.assertRaises(RuntimeError) as c:
+            display.find_virtual(u)
+        self.assertIn(VIRT, str(c.exception))
+        self.assertIn("\\\\.\\DISPLAY9", str(c.exception))
+        with self.assertRaises(RuntimeError):
+            display.ensure_mode(2048, 1536, lambda m: None, u)
+        self.assertEqual(u.changes, [])
+
+    def test_virtual_display_as_the_only_display_is_never_switched(self):
+        u, logs = FakeUser32(real=False), []
+        with self.assertRaises(RuntimeError) as c:
+            display.ensure_mode(2048, 1536, logs.append, u)
+        self.assertEqual(len(u.changes), 0)                            # 连试切都没做
+        self.assertIn("虚拟屏是唯一一块屏", str(c.exception))
+        self.assertIn("--keep-display", str(c.exception))
+        self.assertEqual((logs, display.find_virtual(u)[1]), ([], (1600, 1200, 60)))
+
+    def test_only_display_already_in_the_right_mode_is_fine(self):
+        u = FakeUser32(real=False)
+        self.assertFalse(display.ensure_mode(1600, 1200, lambda m: None, u))
+        self.assertEqual(u.changes, [])
 
     def test_same_mode_changes_nothing(self):
         u, logs = FakeUser32(), []
@@ -104,14 +143,31 @@ class EnsureModeTest(unittest.TestCase):
         with self.assertRaises(RuntimeError) as c:
             display.ensure_mode(2048, 1536, lambda m: None, u)
         self.assertEqual([ch[5] for ch in u.changes], [0x2])          # 只试了，没真切
-        self.assertIn("-2", str(c.exception))
+        self.assertIn("-2（BADMODE）", str(c.exception))
         self.assertIn("--keep-display", str(c.exception))
         self.assertEqual(display.find_virtual(u)[1], (1600, 1200, 60))
 
     def test_refused_change_raises(self):
         with self.assertRaises(RuntimeError) as c:
             display.ensure_mode(2048, 1536, lambda m: None, FakeUser32(change_result=-1))
-        self.assertIn("切换时 ChangeDisplaySettingsEx 返回 -1", str(c.exception))
+        self.assertIn("切换时 ChangeDisplaySettingsEx 返回 -1（FAILED）", str(c.exception))
+        self.assertIn("现在是 1600x1200@60", str(c.exception))
+        self.assertIn("--keep-display", str(c.exception))
+
+    def test_refused_change_reports_the_mode_the_display_ended_up_in(self):
+        class HalfDone(FakeUser32):                                    # 返回要重启，但分辨率其实已经变了
+            def ChangeDisplaySettingsExW(self, name, ref, _hwnd, flags, _param):
+                r = super().ChangeDisplaySettingsExW(name, ref, _hwnd, flags, _param)
+                return r if flags == 0x2 else 1
+        with self.assertRaises(RuntimeError) as c:
+            display.ensure_mode(2048, 1536, lambda m: None, HalfDone())
+        self.assertIn("返回 1（RESTART）", str(c.exception))
+        self.assertIn("现在是 2048x1536@60", str(c.exception))
+
+    def test_unknown_return_code_is_reported_as_a_bare_number(self):
+        with self.assertRaises(RuntimeError) as c:
+            display.ensure_mode(2048, 1536, lambda m: None, FakeUser32(change_result=-9))
+        self.assertIn("返回 -9。", str(c.exception))
 
     def test_change_that_reports_success_but_did_not_take_effect_raises(self):
         logs = []
@@ -120,6 +176,42 @@ class EnsureModeTest(unittest.TestCase):
         self.assertIn("仍是 1600x1200", str(c.exception))
         self.assertIn("--keep-display", str(c.exception))
         self.assertEqual(logs, [])
+
+
+class FakeWindll:
+    """假的 ctypes.windll：只够 scale_percent 用。记下调用顺序；没设 DPI 感知时像真系统一样报 96。"""
+
+    def __init__(self, dpi=144, aware_error=None):
+        self.calls, self.aware, self.user32, self.shcore = [], False, mock.Mock(), mock.Mock()
+        self.user32.MonitorFromPoint.return_value = 7
+
+        def set_aware(level):
+            self.calls.append(("aware", level))
+            if aware_error:
+                raise aware_error
+            self.aware = True
+
+        def get_dpi(_mon, _kind, x, y):
+            self.calls.append("dpi")
+            x._obj.value = y._obj.value = dpi if self.aware else 96
+            return 0
+
+        self.shcore.SetProcessDpiAwareness.side_effect = set_aware
+        self.shcore.GetDpiForMonitor.side_effect = get_dpi
+
+
+class ScalePercentTest(unittest.TestCase):
+    def _scale(self, windll):
+        with mock.patch.object(ctypes, "windll", windll, create=True):
+            return display.scale_percent((1920, 0, 3520, 1200))
+
+    def test_declares_dpi_awareness_before_asking(self):  # 不先声明，系统对谁都报 100%
+        w = FakeWindll(dpi=144)
+        self.assertEqual(self._scale(w), 150)
+        self.assertEqual(w.calls, [("aware", 2), "dpi"])
+
+    def test_failing_to_declare_awareness_is_ignored(self):
+        self.assertEqual(self._scale(FakeWindll(aware_error=OSError("E_ACCESSDENIED"))), 100)
 
 
 @unittest.skipUnless(sys.platform == "win32", "只在 Windows 上：只读枚举，不改任何设置")
@@ -135,7 +227,10 @@ class RealEnumerationTest(unittest.TestCase):
             self.skipTest("这台机器上没有虚拟屏")
         self.assertIn(current, modes)
         self.assertIn((name, current), [(d[0], d[2]) for d in display.list_displays()])
-        self.assertIn(display.scale_percent((0, 0, 1, 1)), (None, 100, 125, 150, 175, 200, 225, 250, 300))
+        scale = display.scale_percent((0, 0, 1, 1))
+        if scale is not None:
+            self.assertIsInstance(scale, int)
+            self.assertTrue(100 <= scale <= 500, scale)
 
 
 if __name__ == "__main__":

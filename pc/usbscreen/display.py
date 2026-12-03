@@ -1,7 +1,9 @@
 """虚拟屏的显示模式：查当前分辨率、列出驱动提供的模式、切换分辨率、读缩放比例。只在 Windows 上能用。
 
 切换用 ChangeDisplaySettingsExW，不需要管理员权限；前提是驱动的模式表里有这个分辨率。
-切之前先让系统试一遍（CDS_TEST），切之后重新读一遍确认真的变了，哪一步不对都报错，不留半截状态
+切之前先让系统试一遍（CDS_TEST），切之后重新读一遍确认真的变了，哪一步不对都报错，并写明虚拟屏现在是什么分辨率；
+虚拟屏是唯一一块屏时不自动切（切坏了就看不到任何画面）。这几类「没切成」的报错带 --keep-display 的提示；
+找不到虚拟屏、找到不止一块、模式表里没有、读不到当前模式这几类不带（那不是手动切一下能绕开的）
 （Virtual Display Driver 的模式表在 C:\\VirtualDisplayDriver\\vdd_settings.xml，本程序不改它）。
 导入本模块不碰 Windows 接口（WSL 上也能导入），调用时才取 user32。
 """
@@ -13,6 +15,8 @@ _ATTACHED = 0x1                          # DISPLAY_DEVICE_ATTACHED_TO_DESKTOP
 _CURRENT = -1                            # ENUM_CURRENT_SETTINGS
 _DM_SIZE_FREQ = 0x80000 | 0x100000 | 0x400000  # DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY
 _CDS_UPDATEREGISTRY, _CDS_TEST = 0x1, 0x2
+_RESULTS = {1: "RESTART", -1: "FAILED", -2: "BADMODE", -3: "NOTUPDATED", -4: "BADFLAGS", -5: "BADPARAM",
+            -6: "BADDUALVIEW"}           # ChangeDisplaySettingsEx 的返回码（DISP_CHANGE_*）
 
 
 class DISPLAY_DEVICEW(ctypes.Structure):
@@ -62,7 +66,10 @@ def _current(user32, name):
 
 
 def list_displays(user32=None):
-    """所有已接入桌面的显示器：[(设备名, 适配器名, (宽, 高, 刷新率))]。只读。"""
+    """所有已接入桌面的显示器：[(设备名, 适配器名, (宽, 高, 刷新率))]。只读。
+
+    哪块屏读不到当前模式就记成 (0, 0, 0)，不耽误列出别的屏。
+    """
     user32 = user32 or ctypes.windll.user32
     out, i = [], 0
     while True:
@@ -72,30 +79,38 @@ def list_displays(user32=None):
             return out
         i += 1
         if dd.StateFlags & _ATTACHED:
-            out.append((dd.DeviceName, dd.DeviceString, _current(user32, dd.DeviceName)))
+            try:
+                current = _current(user32, dd.DeviceName)
+            except RuntimeError:
+                current = (0, 0, 0)
+            out.append((dd.DeviceName, dd.DeviceString, current))
 
 
 def find_virtual(user32=None):
-    """返回虚拟屏的 (设备名, 当前 (宽, 高, 刷新率), 模式集合)；找不到抛 RuntimeError。只读。"""
+    """返回虚拟屏的 (设备名, 当前 (宽, 高, 刷新率), 模式集合)；找不到、或找到不止一块，抛 RuntimeError。只读。"""
     user32 = user32 or ctypes.windll.user32
-    for name, adapter, current in list_displays(user32):
-        if VIRTUAL_NAME not in adapter:
-            continue
-        modes, j = set(), 0
-        while True:
-            m = _mode()
-            if not user32.EnumDisplaySettingsW(name, j, ctypes.byref(m)):
-                break
-            modes.add((m.dmPelsWidth, m.dmPelsHeight, m.dmDisplayFrequency))
-            j += 1
-        return name, current, modes
-    raise RuntimeError(f"找不到虚拟屏（显示适配器名字里含「{VIRTUAL_NAME}」、且已接入桌面的）")
+    found = [(name, current) for name, adapter, current in list_displays(user32) if VIRTUAL_NAME in adapter]
+    if not found:
+        raise RuntimeError(f"找不到虚拟屏（显示适配器名字里含「{VIRTUAL_NAME}」、且已接入桌面的）")
+    if len(found) > 1:
+        raise RuntimeError(f"有 {len(found)} 块虚拟屏接入了桌面（{'、'.join(n for n, _ in found)}），"
+                           "分不清该用哪一块；在虚拟显示驱动的配置里只留一块")
+    name, current = found[0]
+    modes, j = set(), 0
+    while True:
+        m = _mode()
+        if not user32.EnumDisplaySettingsW(name, j, ctypes.byref(m)):
+            break
+        modes.add((m.dmPelsWidth, m.dmPelsHeight, m.dmDisplayFrequency))
+        j += 1
+    return name, current, modes
 
 
 def ensure_mode(width, height, log, user32=None):
     """让虚拟屏处在 width×height；已经是就不动。切了返回 True。
 
-    找不到虚拟屏、模式表里没有、系统试切不通过、切完没变：都抛 RuntimeError（说明里带着绕开的办法）。
+    哪里不对都抛 RuntimeError。虚拟屏是唯一一块屏、系统试切不通过、真切被拒、切完没变：说明里带
+    「手动改好再加 --keep-display」的办法；找不到虚拟屏（或不止一块）、模式表里没有、读不到当前模式：不带。
     """
     user32 = user32 or ctypes.windll.user32
     name, current, modes = find_virtual(user32)
@@ -103,6 +118,9 @@ def ensure_mode(width, height, log, user32=None):
     if target is None:
         return False
     hint = "可以在「设置 → 系统 → 屏幕」里手动把虚拟屏改成这个分辨率，再加 --keep-display 启动"
+    if not any(n != name for n, _adapter, _mode_now in list_displays(user32)):  # 切坏了没有别的屏可以用来改回去
+        raise RuntimeError("虚拟屏是唯一一块屏，自动切分辨率可能让你看不到任何画面，已跳过；"
+                           "请接上/打开内屏后再试，或用 --keep-display 并在显示设置里手动切")
     dm = _mode()
     if not user32.EnumDisplaySettingsW(name, _CURRENT, ctypes.byref(dm)):
         raise RuntimeError(f"读不到 {name} 的当前显示模式")
@@ -111,7 +129,13 @@ def ensure_mode(width, height, log, user32=None):
     for flags, what in ((_CDS_TEST, "试切"), (_CDS_UPDATEREGISTRY, "切换")):  # 试切通过了才真切
         r = user32.ChangeDisplaySettingsExW(name, ctypes.byref(dm), None, flags, None)
         if r != 0:
-            raise RuntimeError(f"把虚拟屏切到 {width}x{height} 失败：{what}时 ChangeDisplaySettingsEx 返回 {r}。{hint}")
+            code = f"{r}（{_RESULTS[r]}）" if r in _RESULTS else str(r)
+            try:                         # 被拒了也可能已经改了一半，把实际状态写出来
+                now = "现在是 %dx%d@%d" % _current(user32, name)
+            except RuntimeError:
+                now = "现在的分辨率读不到"
+            raise RuntimeError(f"把虚拟屏切到 {width}x{height} 失败：{what}时 ChangeDisplaySettingsEx 返回 {code}。"
+                               f"虚拟屏{now}。{hint}")
     now = _current(user32, name)
     if now[:2] != (width, height):
         raise RuntimeError(f"系统说切换成功，但虚拟屏仍是 {now[0]}x{now[1]}，不是 {width}x{height}。{hint}")
@@ -124,6 +148,10 @@ def scale_percent(rect):
     """rect（桌面矩形，物理像素）所在显示器的 Windows 缩放百分比；读不到返回 None。"""
     try:
         user32, shcore = ctypes.windll.user32, ctypes.windll.shcore
+        try:
+            shcore.SetProcessDpiAwareness(2)  # 不先声明，系统对谁都报 100%；重复调用返回 E_ACCESSDENIED 是预期的，无害
+        except (AttributeError, OSError):
+            pass
         user32.MonitorFromPoint.restype = ctypes.c_void_p
         mon = user32.MonitorFromPoint(wt.POINT(rect[0] + 1, rect[1] + 1), 2)  # MONITOR_DEFAULTTONEAREST
         x, y = ctypes.c_uint(), ctypes.c_uint()
