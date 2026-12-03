@@ -181,7 +181,9 @@ class ControlChannel:
                 self.send(protocol.pack(protocol.PONG, seq, t, now_us()))
             elif mtype == protocol.PONG:  # 应答不引出任何东西
                 seq, t, t_rx = protocol.unpack(protocol.PONG, payload)
-                if seq >= self._rtt_from:
+                # 暂停期间到的应答不计往返、不喂对时：iPad 挂起后回来会先补回攒下的应答（「恢复」还在后面），
+                # 往返里含着挂起的时长。paused 由「暂停 / 恢复」消息在这同一个读线程里改，这里读到的就是当前值
+                if seq >= self._rtt_from and not self.paused:
                     rtt = self.clock.on_pong(t, t_rx, now_us())
                     if rtt is not None:
                         self.stats.add("rtt_ms", round(rtt / 1000, 2))

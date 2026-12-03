@@ -212,6 +212,30 @@ class ChannelTest(unittest.TestCase):
         self.assertIsNone(self.ch.clock.offset_us)
         self.assertEqual(self.stats.take().get("rtt_ms", []), [])
 
+    def test_pong_while_paused_does_not_feed_clock_or_rtt_but_still_fires_callback(self):
+        self.ch.PING_INTERVAL = 60
+        self.start()
+        payload = read_msgs(self.ipad, 1)[0][1]
+        seq, t = p.unpack(p.PING, payload)
+        self.ch.paused = True                                      # iPad 说了「暂停」
+        fired = threading.Event()
+        self.ch.ping(on_pong=fired.set)
+        seq2, t2 = p.unpack(p.PING, read_msgs(self.ipad, 1)[0][1])
+        # iPad 挂起后回来，先补回暂停期间攒下的应答，「恢复」还没到：往返里含着挂起的时长
+        self.ipad.sendall(p.pack(p.PONG, seq, t, t + 9_000_000) + p.pack(p.PONG, seq2, t2, t2 + 9_000_000))
+        self.assertTrue(fired.wait(2))                             # 回调照调
+        self.assertIsNone(self.ch.clock.offset_us)
+        self.assertEqual(self.stats.take().get("rtt_ms", []), [])
+        self.ch.paused = False                                     # 恢复之后的应答照常计入
+        self.ch.skip_rtt_before_next_ping()
+        fired.clear()
+        self.ch.ping(on_pong=fired.set)
+        seq3, t3 = p.unpack(p.PING, read_msgs(self.ipad, 1)[0][1])
+        self.ipad.sendall(p.pack(p.PONG, seq3, t3, t3))
+        self.assertTrue(fired.wait(2))
+        self.assertIsNotNone(self.ch.clock.offset_us)
+        self.assertEqual(len(self.stats.take().get("rtt_ms", [])), 1)
+
     def test_handlers_get_messages_unknown_types_skipped_bad_payload_logged(self):
         self.start()
         self.ipad.sendall(p.encode(200, b"future") + p.encode(p.ACK, b"\x00") + p.encode(p.STATS, b"{}"))
