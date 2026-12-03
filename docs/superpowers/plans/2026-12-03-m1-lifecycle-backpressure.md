@@ -1745,7 +1745,7 @@ def handshake(sock, role, session_id, build, timeout=1.0):
     """连上后先发本端握手，再等对方握手（最多 timeout 秒）。
 
     返回 (对方握手的字典, MessageReader, 握手之后已经收到的消息列表)；调用方接着用这个 reader 读后面的字节。
-    等不到抛 HelloTimeout；第一条消息不是握手抛 ProtocolError；版本不一致先发「再见」再抛 VersionMismatch。
+    等不到抛 HelloTimeout；第一条消息不是握手抛 OldPeer（HelloTimeout 的子类，审查后改，以仓库 control.py 为准）；版本不一致先发「再见」再抛 VersionMismatch。
     """
     sock.sendall(protocol.pack_hello({"protocol": protocol.VERSION, "role": role, "session": session_id,
                                       "build": build, "features": []}))
