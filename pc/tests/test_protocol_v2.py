@@ -14,39 +14,39 @@ H = bytes.fromhex
 
 def build(name, f):
     """按样例里的字段，用电脑端的编码函数拼出整条消息。"""
-    if name == "cursor":
+    if name.startswith("cursor"):
         return p.pack(p.CURSOR, f["x"], f["y"], f["visible"], f["t"])
     if name == "ping":
         return p.pack(p.PING, f["seq"], f["t"])
     if name == "pong":
         return p.pack(p.PONG, f["seq"], f["t"], f["t_rx"])
-    if name == "keyframe":
+    if name.startswith("keyframe"):
         return p.pack(p.KEYFRAME, f["reason"], f["code"], f["epoch"])
     if name == "pause":
         return p.pack(p.PAUSE, f["reason"])
     if name == "resume":
         return p.encode(p.RESUME)
-    if name == "ack":
+    if name.startswith("ack"):
         return p.pack(p.ACK, f["epoch"], f["seq"], f["t_recv"], f["t_decoded"], f["t_present"])
-    if name in ("measure_luma_on", "measure_rect"):
+    if name.startswith("measure"):
         return p.pack_measure(f["mode"], f.get("rect"))
     if name == "luma":
         return p.pack_luma(f["epoch"], f["seq"], f["luma"], f["t_recv"], f["t_decoded"], f["t_present"])
-    if name == "bye":
+    if name.startswith("bye"):
         return p.pack_bye(f["reason"], f["text"])
     if name == "config":
         return p.pack_config(f["epoch"], f["width"], f["height"], f["fps"], f["matrix"], f["full_range"],
                              H(f["sps"]), H(f["pps"]))
-    if name == "frame":
+    if name.startswith("frame"):
         return p.pack_frame(f["epoch"], f["seq"], f["flags"], f["t_out"], [H(n) for n in f["nals"]], H(f["damage"]))
-    if name == "hello":
+    if name.startswith("hello"):
         return p.pack_hello(f)
     raise KeyError(name)
 
 
 class VectorTest(unittest.TestCase):
     def test_every_vector_encodes_to_the_shared_bytes(self):
-        self.assertEqual(len(VECTORS), 14)
+        self.assertEqual(len(VECTORS), 22)
         for name, v in VECTORS.items():
             with self.subTest(name):
                 msg = build(name, v["fields"])
@@ -121,6 +121,55 @@ class ReaderTest(unittest.TestCase):
         self.assertEqual((p.VERSION, p.MAX_LEN), (2, 4 * 1024 * 1024))
         self.assertEqual((p.CURSOR, p.PING, p.PONG, p.VIDEO, p.STATS, p.HELLO, p.KEYFRAME, p.PAUSE, p.RESUME, p.ACK,
                           p.MEASURE, p.MEASURE_RESULT, p.BYE, p.CONFIG), (1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15, 16))
+
+
+with open(os.path.join(ROOT, "shared", "protocol-v2-malformed.json"), encoding="utf-8") as f:
+    MALFORMED = json.load(f)
+
+DECODERS = {
+    "ack": lambda b: p.unpack(p.ACK, b), "cursor": lambda b: p.unpack(p.CURSOR, b), "hello": p.unpack_hello,
+    "bye": p.unpack_bye, "measure": p.unpack_measure, "luma": p.unpack_luma, "config": p.unpack_config,
+    "frame": p.unpack_frame, "reader": lambda b: p.MessageReader().feed(b),
+}
+
+
+class SharedMalformedTest(unittest.TestCase):
+    def test_every_shared_malformed_vector_is_rejected(self):
+        self.assertEqual(len(MALFORMED), 18)
+        for v in MALFORMED:
+            with self.subTest(v["name"]), self.assertRaises(p.ProtocolError):
+                DECODERS[v["decoder"]](H(v["payload_hex"]))
+
+
+class HardeningTest(unittest.TestCase):
+    def test_frame_damage_longer_than_payload(self):
+        with self.assertRaises(p.ProtocolError):
+            p.unpack_frame(b"\x00" * 15 + b"\x00\x05" + b"ab")
+
+    def test_hello_rejects_non_finite_and_deep_nesting(self):
+        for raw in (b'{"a":NaN}', b'{"a":Infinity}', b"[" * 100000):
+            with self.subTest(raw[:12]), self.assertRaises(p.ProtocolError):
+                p.unpack_hello(raw)
+
+    def test_measure_partial_rect_rejected_but_mode_only_ok(self):
+        with self.assertRaises(p.ProtocolError):
+            p.unpack_measure(b"\x02\x00\x0a")
+        self.assertEqual(p.unpack_measure(b"\x00"), (0, None))
+
+    def test_luma_empty_payload_rejected(self):
+        with self.assertRaises(p.ProtocolError):
+            p.unpack_luma(b"")
+
+    def test_vectors_with_top_bit_fields_decode_unsigned(self):
+        v = VECTORS["ack_no_present"]
+        self.assertEqual(p.unpack(p.ACK, H(v["hex"])[5:])[:2], (0x8001, 0x80000001))
+        self.assertEqual(v["fields"]["t_present"], 0)
+        fr = p.unpack_frame(H(VECTORS["frame_damage"]["hex"])[5:])
+        self.assertEqual((fr[0], fr[1], fr[4], fr[5]), (0x8001, 0x80000001, H("0102"), [H("419a02")]))
+
+    def test_hello_ipad_decodes_to_fields(self):
+        for n in ("hello_ipad", "hello_video"):
+            self.assertEqual(p.unpack_hello(H(VECTORS[n]["hex"])[5:]), VECTORS[n]["fields"])
 
 
 if __name__ == "__main__":

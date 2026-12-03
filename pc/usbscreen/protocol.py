@@ -61,10 +61,14 @@ def pack_hello(fields):
     return encode(HELLO, json.dumps(fields, separators=(",", ":")).encode())
 
 
+def _reject_constant(name):
+    raise ProtocolError(f"握手里有不允许的数值 {name}")
+
+
 def unpack_hello(payload):
     try:
-        d = json.loads(payload.decode("utf-8"))
-    except ValueError as e:
+        d = json.loads(payload.decode("utf-8"), parse_constant=_reject_constant)
+    except (ValueError, RecursionError) as e:
         raise ProtocolError(f"握手不是合法 JSON：{e}") from e
     if not isinstance(d, dict):
         raise ProtocolError("握手不是 JSON 对象")
@@ -88,8 +92,11 @@ def pack_measure(mode, rect=None):
 def unpack_measure(payload):
     if not payload:
         raise ProtocolError("测量指令为空")
-    rect = _RECT.unpack_from(payload, 1) if len(payload) >= 1 + _RECT.size else None
-    return payload[0], rect
+    if len(payload) == 1:
+        return payload[0], None
+    if len(payload) < 1 + _RECT.size:
+        raise ProtocolError("测量指令的矩形被截断")
+    return payload[0], _RECT.unpack_from(payload, 1)
 
 
 def pack_luma(epoch, seq, luma, t_recv, t_decoded, t_present):
@@ -97,8 +104,10 @@ def pack_luma(epoch, seq, luma, t_recv, t_decoded, t_present):
 
 
 def unpack_luma(payload):
-    """亮度探测结果 → (epoch, seq, luma, t_recv, t_decoded, t_present)；不是亮度探测返回 None。"""
-    if not payload or payload[0] != MEASURE_LUMA:
+    """亮度探测结果 → (epoch, seq, luma, t_recv, t_decoded, t_present)；不是亮度探测返回 None；空内容抛 ProtocolError。"""
+    if not payload:
+        raise ProtocolError("测量结果为空")
+    if payload[0] != MEASURE_LUMA:
         return None
     if len(payload) < _LUMA.size:
         raise ProtocolError("亮度探测结果太短")
@@ -143,6 +152,8 @@ def unpack_frame(payload):
     except struct.error as e:
         raise ProtocolError(f"画面帧太短：{e}") from e
     o = _FRAME.size + dlen
+    if o > len(payload):
+        raise ProtocolError("画面帧的损坏区域被截断")
     damage, nals = payload[_FRAME.size:o], []
     while o < len(payload):
         if o + 4 > len(payload):
