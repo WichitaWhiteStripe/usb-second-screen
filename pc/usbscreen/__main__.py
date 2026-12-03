@@ -271,12 +271,19 @@ def main(argv=None):
     from . import video  # 只用它的两张表（模式、截屏路径）；不碰 Windows 接口
     reconfigure_output()
     ap = argparse.ArgumentParser(prog="usbscreen")
-    ap.add_argument("command", choices=["run", "probe", "measure", "summarize"])
+    ap.add_argument("command", choices=["run", "probe", "measure", "summarize", "offline"])
     ap.add_argument("arg", nargs="?", help="measure 后跟 timer、chart、latency 或 replay；summarize 后跟日志文件路径")
     ap.add_argument("--file", help="measure replay：要回放的 .h264 文件")
     ap.add_argument("--size", default="2048x1536", help="measure replay：文件的分辨率，如 2048x1536")
     ap.add_argument("--fps", type=int, default=30, help="measure replay：按多少帧每秒发")
     ap.add_argument("--minutes", type=float, default=2, help="measure replay：放多久")
+    ap.add_argument("--ref", help="offline：无损参考片段")
+    ap.add_argument("--out", default=os.path.join("..", ".superpowers", "m2", "offline"),
+                    help="offline：输出目录（各候选的码流和 PSNR 记录；默认在仓库里已被忽略的 .superpowers 下）")
+    ap.add_argument("--matrix", choices=["bt709", "bt601"], default="bt709", help="offline：码流实际用的色彩矩阵")
+    ap.add_argument("--full-range", action="store_true", help="offline：码流是全范围（默认有限范围）")
+    ap.add_argument("--only", help="offline：只跑这几个候选，逗号分隔")
+    ap.add_argument("--paths", action="store_true", help="offline：不筛编码参数，改为逐条试截屏到编码器的转色路径")
     ap.add_argument("--ffmpeg", default=r"bin\ffmpeg.exe")
     ap.add_argument("--mode", choices=["smooth", "native"], default=DEFAULT_MODE,
                     help="smooth：1600×1200 的 60 帧；native：iPad 原生 2048×1536 的 30 帧")
@@ -294,6 +301,19 @@ def main(argv=None):
         from . import measure  # 汇总只用纯计算，WSL 上也能跑
         with open(a.arg, encoding="utf-8", errors="replace") as f:
             print(measure.format_summary(measure.summarize_log(f)))
+        return
+    if a.command == "offline":
+        from . import offline
+        size, names = parse_size(a.size), a.only.split(",") if a.only else None
+        if a.paths and size is not None:
+            offline.probe_paths(a.ffmpeg, a.out, a.fps, size, names=[a.capture] if a.capture else None,
+                                enc_args=shlex.split(a.enc_args) if a.enc_args else None)
+            return
+        if not a.ref or size is None or any(n not in offline.CANDIDATES for n in names or []):
+            ap.error(f"offline 要 --ref <参考片段>、--size 形如 2048x1536；--only 可选：{'、'.join(offline.CANDIDATES)}")
+        ffprobe = os.path.join(os.path.dirname(a.ffmpeg), "ffprobe.exe")
+        offline.screen(a.ffmpeg, ffprobe, a.ref, a.out, a.fps, size, a.capture or video.CAPTURE, a.matrix,
+                       a.full_range, names=names)
         return
     a.switch = not a.keep_display
     if a.command == "measure" and a.arg == "replay":
