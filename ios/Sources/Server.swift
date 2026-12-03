@@ -100,11 +100,12 @@ final class Server {
     static let port: UInt16 = 27100
     weak var delegate: ServerDelegate?
 
-    private let stateLock = NSLock()   // 保护下面五个
+    private let stateLock = NSLock()   // 保护下面六个
     private var session: String?
     private var control: Connection?
     private var video: Connection?
     private var clock = ClockSync()
+    private var clockValidFrom: UInt64 = 0  // 发出时刻早于它的心跳，应答回来不计入对时（见 resetClock）
     private var pingSeq: UInt32 = 0
     /// 画面消息的交付（serverConfig / serverFrame）和会话切换互斥：
     /// 会话一换，旧画面连接上还在路上的配置和帧就不再交给解码器（否则旧世代号会盖住新会话的世代 1）。
@@ -138,6 +139,14 @@ final class Server {
     var clockOffsetUs: Int64? {
         stateLock.lock(); defer { stateLock.unlock() }
         return clock.offsetUs
+    }
+
+    /// App 回到前台时调用（任意线程）：离开前台期间的对时样本作废，从头对时。
+    /// 重置之前发出的心跳，应答这时才回来的也不计入（它的往返时间里含着离开前台的那一段）。
+    func resetClock() {
+        stateLock.lock(); defer { stateLock.unlock() }
+        clock.reset()
+        clockValidFrom = nowUs()
     }
 
     /// 心跳请求每秒一次，只在控制连接上；应答由对方发回，在 runControl 里处理。
@@ -265,7 +274,9 @@ final class Server {
             case .pong?:  // 应答不引出任何东西
                 if let p = Wire.parsePong(m.payload) {
                     let now = nowUs()
-                    stateLock.lock(); clock.onPong(tSend: p.t, tRxRemote: p.tRx, now: now); stateLock.unlock()
+                    stateLock.lock()
+                    if p.t >= clockValidFrom { clock.onPong(tSend: p.t, tRxRemote: p.tRx, now: now) }
+                    stateLock.unlock()
                 }
             case .cursor?:
                 // 坐标不是有限数（NaN、无穷大）的光标消息丢弃：交给图层会抛异常

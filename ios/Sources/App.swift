@@ -4,13 +4,18 @@ import AVFoundation
 @UIApplicationMain
 final class AppDelegate: UIResponder, UIApplicationDelegate {
     var window: UIWindow?
+    private let root = ViewController()
+
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         application.isIdleTimerDisabled = true
         window = UIWindow(frame: UIScreen.main.bounds)
-        window?.rootViewController = ViewController()
+        window?.rootViewController = root
         window?.makeKeyAndVisible()
         return true
     }
+
+    func applicationWillResignActive(_ application: UIApplication) { root.pause(application) }
+    func applicationDidBecomeActive(_ application: UIApplication) { root.resume() }
 }
 
 final class ViewController: UIViewController, ServerDelegate {
@@ -18,10 +23,25 @@ final class ViewController: UIViewController, ServerDelegate {
     private let decoder = VideoDecoder()
     private let videoLayer = AVSampleBufferDisplayLayer()
     private let dot = CALayer()
-    private let status = UILabel()
+    private let status = UILabel()      // 屏幕中间的连接状态
+    private let recovering = UILabel()  // 角落的小提示：已连上，但这一轮的第一帧还没到
     private let sendQueue = DispatchQueue(label: "control.send")  // 所有发往电脑的消息都从这里发，主线程和解码线程不碰 socket
+
+    // 以下只在主线程读写
+    private var paused = false                // 不在前台（已发过「暂停」）
+    private var awaitingFrame = false         // 已连上，但这一轮的第一帧还没显示
     private var lastStats = CACurrentMediaTime()
-    private var videoSize = CGSize(width: 1600, height: 1200)  // 只在主线程读写
+    private var videoSize = CGSize(width: 1600, height: 1200)
+    private var lumaHigh: Bool?               // 亮度探测：上一帧在中点之上还是之下
+
+    private let statsLock = NSLock()          // 保护下面三个（解码线程、网络线程和主线程都会碰）
+    private var pacing = PacingStats()
+    private var newFrames = 0
+    private var pendingCursor: [UInt64] = []  // 上个刷新周期以来画过的光标消息的钩子时刻
+
+    private let activeLock = NSLock()         // 保护 activeSince（主线程写，握手的网络线程读）
+    private var activeSince: Double? = CACurrentMediaTime()  // 这一次回到前台的时刻；不在前台时为 nil
+
     /// 握手里不会变的字段：viewDidLoad 里（server.start() 之前）取一次，之后只读，网络线程直接拿。
     /// 不在握手时回主线程取：握手耗时不能取决于主线程忙不忙（电脑端只等 1 秒）。
     private var helloFields: [String: Any] = [:]
@@ -45,6 +65,11 @@ final class ViewController: UIViewController, ServerDelegate {
         status.textAlignment = .center
         status.text = "启动中"
         view.addSubview(status)
+        recovering.textColor = UIColor(white: 1, alpha: 0.7)
+        recovering.font = UIFont.systemFont(ofSize: 13)
+        recovering.text = "恢复中"
+        recovering.isHidden = true
+        view.addSubview(recovering)
         decoder.onFrame = { [weak self] out in self?.decoded(out) }
         decoder.onNeedKeyframe = { [weak self] reason, code, epoch in
             guard let self = self else { return }
@@ -61,25 +86,120 @@ final class ViewController: UIViewController, ServerDelegate {
         super.viewDidLayoutSubviews()
         videoLayer.frame = view.bounds
         status.frame = CGRect(x: 0, y: view.bounds.midY - 20, width: view.bounds.width, height: 40)
+        recovering.frame = CGRect(x: 12, y: view.bounds.maxY - 28, width: 120, height: 20)
     }
 
-    /// 每秒把解码统计发回电脑写日志
+    /// 只在主线程调用。
+    private func setAwaitingFrame(_ on: Bool) {
+        awaitingFrame = on
+        recovering.isHidden = !on
+    }
+
+    /// 节奏统计从头记（新会话、回到前台）：否则第一条「帧间隔」会是断开或暂停的时长。任意线程。
+    private func resetPacing() {
+        statsLock.lock()
+        pacing = PacingStats(); newFrames = 0; pendingCursor.removeAll()
+        statsLock.unlock()
+    }
+
+    // MARK: 生命周期（规格 5.3）
+
+    /// 即将失去前台：先在控制连接上说「暂停」（申请一小段后台时间把它发完），再丢掉解码会话和旧画面。
+    func pause(_ app: UIApplication) {
+        guard !paused else { return }
+        paused = true
+        activeLock.lock(); activeSince = nil; activeLock.unlock()
+        // 后台任务的开始、结束、过期处理都在主线程；发送在 sendQueue（最多阻塞 200 ms，不能占主线程）
+        var task = UIBackgroundTaskIdentifier.invalid
+        task = app.beginBackgroundTask {
+            if task != .invalid { app.endBackgroundTask(task); task = .invalid }
+        }
+        sendQueue.async { [server] in
+            server.sendControl(Wire.pause(reason: 1))
+            DispatchQueue.main.async {
+                if task != .invalid { app.endBackgroundTask(task); task = .invalid }
+            }
+        }
+        decoder.invalidate()
+        videoLayer.flushAndRemoveImage()
+        setAwaitingFrame(server.hasControl)
+    }
+
+    /// 回到前台：控制连接还在就说「恢复」；不在就等电脑连进来（握手里带上回到前台多久了）。
+    func resume() {
+        guard paused else { return }
+        paused = false
+        let now = CACurrentMediaTime()
+        activeLock.lock(); activeSince = now; activeLock.unlock()
+        lumaHigh = nil
+        lastStats = now
+        resetPacing()                          // 新的一轮统计：暂停的时长不算进帧间隔
+        _ = decoder.takeStats()                // 暂停期间攒下的解码计数不要
+        decoder.checkStall(active: false)      // 「多久没解出帧」从现在算起
+        server.resetClock()                    // 对时从头来
+        setAwaitingFrame(server.hasControl)
+        sendQueue.async { [server] in server.sendControl(Wire.resume()) }
+    }
+
+    // MARK: 每个刷新周期
+
     @objc private func tick(_ link: CADisplayLink) {
         let now = link.timestamp
+        if paused {
+            // 不在前台：不记节奏、不发统计（这段时间没有画面，记下来只会被当成卡顿）
+            if now - lastStats >= 1 { lastStats = now; decoder.checkStall(active: false) }
+            return
+        }
+        let offset = server.clockOffsetUs
+        // 这个周期的目标显示时刻（iPad 时钟，微秒）；不是有限数或超出范围时为 nil
+        let target = Int64(exactly: (link.targetTimestamp * 1_000_000).rounded())
+        statsLock.lock()
+        let n = newFrames; newFrames = 0
+        pacing.tick(newFrames: n)
+        if let offset = offset, let target = target {
+            // 光标图层已改，最早在这个周期的目标时刻显示出来；换算到电脑时钟后减去钩子时刻。
+            // 钩子时刻是线上来的，任何一步溢出就丢掉这个样本
+            let (pcTarget, o1) = target.addingReportingOverflow(offset)
+            if !o1 {
+                for t in pendingCursor {
+                    guard let hook = Int64(exactly: t) else { continue }
+                    let (d, o2) = pcTarget.subtractingReportingOverflow(hook)
+                    if !o2 { pacing.cursorDelay(ms: Double(d) / 1000) }
+                }
+            }
+        }
+        pendingCursor.removeAll()
+        statsLock.unlock()
         guard now - lastStats >= 1 else { return }
         lastStats = now
+        sendStats()
+    }
+
+    /// 每秒把解码和显示节奏统计发回电脑写日志（字段名见规格 9.6）。只在前台时调用。
+    private func sendStats() {
+        decoder.checkStall(active: server.hasVideo)
         let s = decoder.takeStats()
-        let fields: [String: Any] = [
-            "decode_fps": s.fps, "decode_errors": s.errors,
-            "decode_ms_avg": (s.avgMs * 100).rounded() / 100, "decode_ms_max": (s.maxMs * 100).rounded() / 100,
-            "dropped": s.dropped, "last_error": s.lastError, "inflight_max": s.inflightMax,
-        ]
+        statsLock.lock()
+        pacing.inflight(s.inflightMax)
+        var fields = pacing.take()
+        statsLock.unlock()
+        fields["decode_fps"] = s.fps
+        fields["decode_errors"] = s.errors
+        fields["decode_ms_avg"] = (s.avgMs * 100).rounded() / 100
+        fields["decode_ms_max"] = (s.maxMs * 100).rounded() / 100
+        fields["dropped"] = s.dropped
+        fields["last_error"] = s.lastError
+        fields["thermal"] = ProcessInfo.processInfo.thermalState.rawValue  // 0 正常、1 偏热、2 严重、3 危急
         sendQueue.async { [server] in server.sendControl(Wire.stats(fields)) }
     }
 
     // MARK: 解码输出（VideoToolbox 的线程）
 
     private func decoded(_ out: VideoDecoder.Output) {
+        statsLock.lock()
+        newFrames += 1
+        pacing.frameArrived(at: CACurrentMediaTime())
+        statsLock.unlock()
         var fmt: CMVideoFormatDescription?
         CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: out.image, formatDescriptionOut: &fmt)
         var sample: CMSampleBuffer?
@@ -95,14 +215,24 @@ final class ViewController: UIViewController, ServerDelegate {
         }
         let ready = sample
         DispatchQueue.main.async {
-            var tPresent: UInt64 = 0  // 没显示的帧回报 0
-            if let sb = ready {
+            var tPresent: UInt64 = 0  // 没显示的帧（暂停期间到的、包不成样本的）回报 0
+            if let sb = ready, !self.paused {
                 if self.videoLayer.status == .failed { self.videoLayer.flush() }
                 self.videoLayer.enqueue(sb)
                 tPresent = nowUs()
+                if self.awaitingFrame { self.setAwaitingFrame(false) }
             }
-            let ack = Wire.ack(epoch: out.epoch, seq: out.seq, tRecv: out.tRecv, tDecoded: out.tDecoded, tPresent: tPresent)
-            self.sendQueue.async { [server = self.server] in server.sendControl(ack) }
+            var messages = [Wire.ack(epoch: out.epoch, seq: out.seq, tRecv: out.tRecv, tDecoded: out.tDecoded, tPresent: tPresent)]
+            if let luma = out.luma {
+                let high = luma >= 128
+                if let was = self.lumaHigh, was != high {  // 亮度跨过中点：这一帧就是含翻转的那帧
+                    messages.append(Wire.luma(epoch: out.epoch, seq: out.seq, luma: luma, tRecv: out.tRecv,
+                                              tDecoded: out.tDecoded, tPresent: tPresent))
+                }
+                self.lumaHigh = high
+            }
+            let toSend = messages
+            self.sendQueue.async { [server = self.server] in toSend.forEach { server.sendControl($0) } }
         }
     }
 
@@ -112,7 +242,16 @@ final class ViewController: UIViewController, ServerDelegate {
         DispatchQueue.main.async { self.status.text = text; self.status.isHidden = text.isEmpty }
     }
 
-    func serverHelloFields() -> [String: Any] { return helloFields }
+    /// 缓存的字段加上「回到前台已多少毫秒」。不回主线程取；不在前台时不带 active_ms。
+    func serverHelloFields() -> [String: Any] {
+        var fields = helloFields
+        activeLock.lock(); let since = activeSince; activeLock.unlock()
+        if let since = since {
+            let ms = (CACurrentMediaTime() - since) * 1000
+            if ms >= 0, ms < 1e15 { fields["active_ms"] = Int(ms) }
+        }
+        return fields
+    }
 
     /// 只在主线程调用（用到 UIScreen、UIDevice）。
     private static func readHelloFields() -> [String: Any] {
@@ -129,13 +268,28 @@ final class ViewController: UIViewController, ServerDelegate {
         ]
     }
 
-    func serverControlUp() { decoder.reset() }
+    /// 新的控制会话。可能是顶掉旧会话来的（那时旧会话不会再报 serverControlDown），所以这里把每样状态都重置一遍。
+    func serverControlUp() {
+        decoder.reset()
+        decoder.probeLuma = false
+        resetPacing()
+        DispatchQueue.main.async {
+            self.lumaHigh = nil
+            self.videoLayer.flushAndRemoveImage()  // 被顶掉的旧会话留下的画面不留
+            self.setAwaitingFrame(true)
+            // 电脑在 iPad 不在前台时连了进来：它不知道这边暂停着，补说一次
+            if self.paused { self.sendQueue.async { [server = self.server] in server.sendControl(Wire.pause(reason: 1)) } }
+        }
+    }
 
     func serverControlDown() {
         decoder.reset()  // 先等在解码中的帧都交完（它们的入队排在下面这次清屏之前），清掉的画面才不会被迟到的帧补回来
+        decoder.probeLuma = false
         DispatchQueue.main.async {
             self.videoLayer.flushAndRemoveImage()  // 断开时清掉旧画面
             self.dot.isHidden = true
+            self.lumaHigh = nil
+            self.setAwaitingFrame(false)
         }
     }
 
@@ -149,16 +303,24 @@ final class ViewController: UIViewController, ServerDelegate {
             self.dot.isHidden = !c.visible
             self.dot.position = p
             CATransaction.commit()
+            guard !self.paused else { return }  // 不在前台时画了也看不到，不计延迟
+            self.statsLock.lock()
+            if self.pendingCursor.count < 256 { self.pendingCursor.append(c.t) }  // 一个刷新周期里到不了这么多
+            self.statsLock.unlock()
         }
     }
 
-    func serverMeasure(_ m: MeasureMsg) {}  // 亮度探测在下一个任务里接上
+    func serverMeasure(_ m: MeasureMsg) {
+        decoder.probeLuma = m.mode == 1  // 模式 2（回传一块）在里程碑 2 实现
+        DispatchQueue.main.async { self.lumaHigh = nil }
+    }
 
     func serverConfig(_ c: ConfigMsg) {
         decoder.configure(c)
         DispatchQueue.main.async {
             if c.width > 0, c.height > 0 { self.videoSize = CGSize(width: Int(c.width), height: Int(c.height)) }
             self.videoLayer.flushAndRemoveImage()  // 新世代：旧画面不可靠，等这一世代的完整帧
+            self.setAwaitingFrame(true)
         }
     }
 

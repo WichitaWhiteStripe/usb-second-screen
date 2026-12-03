@@ -21,8 +21,11 @@ final class VideoDecoder {
     var onFrame: ((Output) -> Void)?
     /// 需要一个完整帧才能继续：reason 1 解码出错、2 会话建不起来、3 长时间无帧；code 是系统错误码；同一原因最多每 500 ms 一次
     var onNeedKeyframe: ((_ reason: UInt8, _ code: Int32, _ epoch: UInt16) -> Void)?
-    /// 亮度探测开关（规格 4.1 甲）
-    var probeLuma = false
+    /// 亮度探测开关（规格 4.1 甲）。控制读线程写、画面读线程读，所以过锁。
+    var probeLuma: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return probeLumaOn }
+        set { lock.lock(); probeLumaOn = newValue; lock.unlock() }
+    }
 
     private let decodeLock = NSLock()  // configure / decode / invalidate / reset 互斥（它们可能来自先后两条画面连接的读线程）
     private var epoch: UInt16?
@@ -31,6 +34,7 @@ final class VideoDecoder {
 
     private let lock = NSLock()        // 保护下面这些；解码回调在别的线程
     private var waitingForIDR = true
+    private var probeLumaOn = false
     private var frames = 0, errors = 0, dropped = 0, lastError: OSStatus = 0
     private var msTotal = 0.0, msMax = 0.0
     private var inflight = 0, inflightMax = 0
