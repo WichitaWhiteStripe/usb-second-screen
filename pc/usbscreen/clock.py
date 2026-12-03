@@ -8,10 +8,17 @@ def now_us():
 
 
 class ClockSync:
-    """offset_us = 对方时钟 − 本端时钟。每次心跳应答给一个样本，取最近 keep 次里往返最短的那次。"""
+    """offset_us = 对方时钟 − 本端时钟。每次心跳应答给一个样本，取最近 keep 次里往返最短的那次。
+
+    非线程安全；跨线程调用时由调用方持锁。
+    """
 
     def __init__(self, keep=10):
         self._samples = collections.deque(maxlen=keep)  # (往返微秒, 偏移微秒)
+
+    def reset(self):
+        """清掉所有样本（iPad 挂起恢复后，之前的样本和挂起期间排队的应答都会让偏移失真）。"""
+        self._samples.clear()
 
     def on_pong(self, t_send, t_rx_remote, t_now):
         """t_send：本端发请求的时刻；t_rx_remote：对方收到请求的时刻（对方时钟）；t_now：本端收到应答的时刻。

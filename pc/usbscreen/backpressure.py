@@ -3,7 +3,10 @@ import collections
 
 
 class Backpressure:
-    """一个世代内的积压判断。时刻单位是微秒，由调用方传入。"""
+    """一个世代内的积压判断。时刻单位是微秒，由调用方传入。
+
+    非线程安全；跨线程调用时由调用方持锁。
+    """
 
     UNACKED_LIMIT = 6          # 未确认帧数超过它（约 100 ms）……
     UNACKED_HOLD_US = 200_000  # ……并持续这么久，就重新对齐
@@ -34,7 +37,7 @@ class Backpressure:
         self._update(now)
 
     def on_ack(self, seq, now):
-        if seq > self.acked:
+        if self.acked < seq <= self.sent:
             self.acked = seq
         self._update(now)
 
@@ -51,7 +54,10 @@ class Backpressure:
 
 
 class FpsPolicy:
-    """iPad 持续跟不上时把帧率降到 30，平稳 5 分钟后升回 60。时刻单位是秒。不设中间档。"""
+    """iPad 持续跟不上时把帧率降到 30，平稳 5 分钟后升回 60。时刻单位是秒。不设中间档。
+
+    非线程安全；跨线程调用时由调用方持锁。
+    """
 
     WINDOW_S = 60.0       # 这么长时间内……
     REALIGNS = 2          # ……重新对齐达到这么多次，且 iPad「在解码中的帧数」持续 ≥ INFLIGHT，就降

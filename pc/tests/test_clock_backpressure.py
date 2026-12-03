@@ -28,6 +28,15 @@ class ClockSyncTest(unittest.TestCase):
         self.assertIsNone(c.on_pong(5000, 1, 4000))
         self.assertIsNone(c.offset_us)
 
+    def test_reset_makes_next_sample_alone_decide(self):
+        c = clock.ClockSync()
+        c.on_pong(0, 100_050, 100)      # 往返 100，偏移 100000
+        c.reset()
+        self.assertIsNone(c.offset_us)
+        self.assertIsNone(c.to_local(5))
+        c.on_pong(1000, 509_000, 9000)  # 往返 8000，偏移 504000
+        self.assertEqual(c.offset_us, 504_000)
+
     def test_now_us_is_monotonic_microseconds(self):
         a = clock.now_us()
         b = clock.now_us()
@@ -75,6 +84,15 @@ class BackpressureTest(unittest.TestCase):
         b.on_ack(4, 0)
         b.on_ack(2, 0)
         self.assertEqual(b.acked, 4)
+
+    def test_ack_above_sent_is_ignored(self):
+        b = Backpressure()
+        b.on_sent(3, 0)
+        b.on_ack(9, 0)
+        self.assertEqual(b.acked, -1)
+        self.assertEqual(b.unacked, 4)
+        b.on_ack(3, 0)
+        self.assertEqual(b.unacked, 0)
 
     def test_three_overflows_trigger_and_reset_clears(self):
         b = Backpressure()
