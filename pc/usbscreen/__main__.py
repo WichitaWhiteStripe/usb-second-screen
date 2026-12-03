@@ -6,6 +6,7 @@ import threading
 import time
 
 WIDTH, HEIGHT, PORT = 1600, 1200, 27100
+SCREEN_RETRY_S = 10  # 找不到虚拟屏时的重试间隔
 
 
 _sink = None  # measure latency 用：把日志行也收下来，测完交给 summarize
@@ -25,49 +26,55 @@ def reconfigure_output():
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 
-def supervise(a, rect, probe=None, stop=None):
-    """一直跑：等设备 → 连 → 跑会话 → 断了按快速重连的间隔再连。probe 做完或 stop 置位后返回。
+def supervise(a, rect=None, probe=None, stop=None):
+    """一直跑：等设备 → 连 → 跑会话 → 断了按退避间隔再连。probe 做完或 stop 置位后返回。
 
-    stop 置位后循环 1 秒内退出：停掉并等 DeviceWatcher，并关掉在用的连接让正在跑的会话结束。
+    rect 不给就在找屏循环里自己取（找不到虚拟屏每 SCREEN_RETRY_S 秒重试）。
+    stop 置位后循环 1 秒内退出：停掉并等 DeviceWatcher，并关掉在用的连接让正在跑的会话结束；
+    会话进行中设备被拔掉（watcher 报的设备号变了）也关连接，会话随之结束。
     """
     from . import session, usbmux, video
     from .backpressure import Throttle, retry_delay
     stop = stop or threading.Event()
-    state = None  # 只在状态变化时记日志
-
-    def note(new, msg):
-        nonlocal state
-        if state != new:
-            state = new
-            log(msg)
 
     out = None
     while out is None and not stop.is_set():
         try:
             out = video.find_output(a.ffmpeg, WIDTH, HEIGHT)
+            if rect is None:
+                from . import cursor
+                rect = cursor.monitor_rect(WIDTH, HEIGHT)
         except RuntimeError as e:
-            note("no-screen", f"{e}，每 10 秒重试")
-            stop.wait(10)
+            out = None
+            log(f"{e}，每 {SCREEN_RETRY_S:g} 秒重试")
+            stop.wait(SCREEN_RETRY_S)
     if stop.is_set():
         return
     log(f"虚拟屏 ddagrab output_idx={out}，桌面矩形 {rect}")
     tap = video.StreamTap(a.dump_dir, record=a.record)
     watcher = usbmux.DeviceWatcher()
     watcher.start()
-    conns, finished = [], threading.Event()
+    conns, finished, cur = [], threading.Event(), {"dev": None}
 
-    def close_on_stop():  # 会话本身不看 stop；关掉连接它就会结束
+    def close_conns():
+        for c in list(conns):
+            try:
+                c.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            c.close()
+        conns.clear()
+
+    def guard():  # 会话本身不看 stop 和设备变化；关掉连接它就会结束
         while not (stop.is_set() or finished.is_set()):
             stop.wait(0.2)
+            dev = cur["dev"]
+            if dev is not None and watcher.device() != dev:
+                close_conns()
         if stop.is_set():
-            for c in list(conns):
-                try:
-                    c.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
-                c.close()
+            close_conns()
 
-    threading.Thread(target=close_on_stop, daemon=True).start()
+    threading.Thread(target=guard, daemon=True).start()
 
     def open_conn(dev):
         c = usbmux.connect(dev, PORT)
@@ -77,14 +84,24 @@ def supervise(a, rect, probe=None, stop=None):
             raise ConnectionError("已停止")
         return c
 
-    old_app, lost_at, last_dev = Throttle(60), time.monotonic(), None
+    state = None  # 只在状态变化时记日志
+    old_app, version_msg = Throttle(60), Throttle(60)
+
+    def session_log(msg):
+        if "请更新" in msg and not version_msg.ok(time.monotonic()):
+            return  # 协议版本不一致每分钟最多记一次（这条日志由 session 写）
+        log(msg)
+
+    lost_at, last_dev = time.monotonic(), None
     build = os.environ.get("USBSCREEN_BUILD", "dev")
     try:
         while not stop.is_set():
             dev = watcher.device()
             if dev is None:
                 last_dev = None
-                note("wait", "等待 iPad 接入（USB）")
+                if state != "wait":
+                    state = "wait"
+                    log("等待 iPad 接入（USB）")
                 if watcher.changed.wait(0.2):
                     watcher.changed.clear()
                 lost_at = time.monotonic()
@@ -92,18 +109,27 @@ def supervise(a, rect, probe=None, stop=None):
             if dev != last_dev:
                 last_dev = dev
                 log(f"iPad 已接入（USB，设备号 {dev}）")
+            started = time.monotonic()
+            cur["dev"] = dev
             try:
                 result = session.run_session(lambda: open_conn(dev),
                                              lambda fps: video.ffmpeg_cmd(a.ffmpeg, out, fps=fps),
-                                             rect, log, size=(WIDTH, HEIGHT), build=build, tap=tap, probe=probe)
+                                             rect, session_log, size=(WIDTH, HEIGHT), build=build, tap=tap,
+                                             probe=probe)
             except (ConnectionError, OSError) as e:
-                note("conn-err", f"连不上 iPad（持续重试）：{e}")
+                if stop.is_set():
+                    break
+                if state != "conn-err":
+                    state = "conn-err"
+                    log(f"连不上 iPad（持续重试）：{e}")
                 stop.wait(retry_delay(time.monotonic() - lost_at))
                 continue
             except Exception as e:
                 log(f"会话异常：{e!r}")
                 result = "ended"
-            conns.clear()
+            finally:
+                cur["dev"] = None
+                conns.clear()
             if result == "done":
                 return
             if result in ("old-app", "version"):
@@ -111,8 +137,10 @@ def supervise(a, rect, probe=None, stop=None):
                     log("iPad 上的 App 版本过旧，需要重新安装")
                 stop.wait(1.0)
                 continue
-            state, lost_at = None, time.monotonic()
-            stop.wait(retry_delay(0))
+            state = None
+            if time.monotonic() - started >= 2:  # 撑了 2 秒以上才算「刚断开」；秒退的会话沿用上次的 lost_at，间隔自然退避
+                lost_at = time.monotonic()
+            stop.wait(retry_delay(time.monotonic() - lost_at))
     finally:
         finished.set()
         watcher.stop()
@@ -136,6 +164,9 @@ def main(argv=None):
         from . import measure  # 汇总只用纯计算，WSL 上也能跑
         with open(a.arg, encoding="utf-8", errors="replace") as f:
             print(measure.format_summary(measure.summarize_log(f)))
+        return
+    if a.command == "run":
+        supervise(a)  # 虚拟屏和桌面矩形在 supervise 里找，找不到每 10 秒重试
         return
     from . import cursor  # 以下都要 Windows：延迟导入，别的平台跑测试时不报错
     rect = cursor.monitor_rect(WIDTH, HEIGHT)
@@ -164,7 +195,6 @@ def main(argv=None):
         from . import video
         log(f"虚拟屏 ddagrab output_idx={video.find_output(a.ffmpeg, WIDTH, HEIGHT)}，桌面矩形 {rect}")
         return
-    supervise(a, rect)
 
 
 if __name__ == "__main__":
