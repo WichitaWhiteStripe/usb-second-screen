@@ -67,6 +67,13 @@ class ContrastTest(unittest.TestCase):
         self.assertAlmostEqual(q.line_contrast(cols, self.W, self.H, "cols"), 110 / 219)
         self.assertAlmostEqual(q.line_contrast(cols, self.W, self.H, "cols", full=True), 110 / 255)
 
+    def test_bad_axis_or_empty_raises(self):
+        with self.assertRaises(ValueError):
+            q.line_contrast(bytes(16), 4, 4, "diagonal")
+        for w, h in ((0, 4), (4, 0), (0, 0)):
+            with self.subTest(w=w, h=h), self.assertRaises(ValueError):
+                q.line_contrast(b"", w, h, "rows")
+
     def test_odd_size_or_wrong_length_raises(self):
         with self.assertRaises(ValueError):
             q.line_contrast(bytes(15), 5, 3, "rows")
@@ -88,6 +95,14 @@ class BarsTest(unittest.TestCase):
         self.assertGreater(ranked[1][0], 10)
 
 
+class BarsInputTest(unittest.TestCase):
+    def test_length_mismatch_or_empty_raises(self):
+        samples = [q.ycbcr(*rgb) for rgb in BARS]
+        for s, b in ((samples[:-1], BARS), (samples, BARS[:-1]), ([], []), ([], BARS)):
+            with self.assertRaises(ValueError):
+                q.classify_bars(s, b)
+
+
 class Nv12Test(unittest.TestCase):
     def test_split_crop_and_patch_mean(self):
         w, h = 32, 32
@@ -98,8 +113,38 @@ class Nv12Test(unittest.TestCase):
         self.assertEqual(q.patch_mean(yp, cp, w, 16, 16), (100, 90, 240))
         self.assertEqual(q.crop(bytes(range(16)), 4, 1, 2, 2, 2), bytes([9, 10, 13, 14]))
 
+    def test_patch_mean_bottom_half_uses_bottom_chroma(self):
+        w, h = 32, 32
+        y = bytes([100]) * (w * h)
+        c = bytes([90, 240]) * (w // 2) * (h // 4) + bytes([60, 200]) * (w // 2) * (h // 4)
+        yp, cp = q.nv12_split(y + c, w, h)
+        self.assertEqual(q.patch_mean(yp, cp, w, 16, 24), (100, 60, 200))
+        self.assertEqual(q.patch_mean(yp, cp, w, 16, 8), (100, 90, 240))
+
+    def test_patch_mean_odd_centre_aligns_down_to_even(self):
+        w, h = 32, 32
+        y = bytes([100]) * (w * h)
+        c = bytes(v for k in range(w // 2) for v in (10 * k, 200 - 10 * k)) * (h // 2)
+        yp, cp = q.nv12_split(y + c, w, h)
+        want = q.patch_mean(yp, cp, w, 16, 16, 4)
+        self.assertEqual(want, (100, 75, 125))
+        self.assertEqual(q.patch_mean(yp, cp, w, 17, 17, 4), want)
+
+    def test_patch_mean_bad_size_or_out_of_bounds_raises(self):
+        w, h = 32, 32
+        yp, cp = q.nv12_split(bytes(w * h * 3 // 2), w, h)
+        for cx, cy, size in ((16, 16, 7), (16, 16, 0), (4, 16, 8), (16, 4, 8), (28, 16, 8),
+                             (16, 28, 8), (-2, 16, 8), (16, -2, 8)):
+            with self.subTest(cx=cx, cy=cy, size=size), self.assertRaises(ValueError):
+                q.patch_mean(yp, cp, w, cx, cy, size)
+
+    def test_crop_out_of_bounds_raises(self):
+        for args in ((-1, 0, 2, 2), (0, -1, 2, 2), (3, 0, 2, 2), (0, 3, 2, 2), (0, 0, 5, 1)):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                q.crop(bytes(16), 4, *args)
+
     def test_bad_sizes_raise(self):
-        for data, w, h in ((b"\0" * 5, 2, 2), (b"\0" * 6, 3, 2), (b"\0" * 12, 4, 3)):
+        for data, w, h in ((b"\0" * 5, 2, 2), (b"\0" * 6, 3, 2), (b"\0" * 12, 4, 3), (bytes(9), 3, 2)):
             with self.subTest(w=w, h=h), self.assertRaises(ValueError):
                 q.nv12_split(data, w, h)
 
@@ -116,6 +161,9 @@ class StatsFileTest(unittest.TestCase):
         v = [30, 30, 33, 37, 41, 39, 42, 45, 45]
         self.assertEqual(q.settle_frames(v, 2), 4)        # 第 2 帧停下，再过 4 帧（第 6 帧）起一直 ≥ 40
         self.assertEqual(q.settle_frames(v, 6), 0)
+        self.assertEqual(q.settle_frames([30, 40.0, 40.0], 0), 1)      # 恰好等于阈值算达标
+        self.assertEqual(q.settle_frames([39.99, 40.0], 0), 1)
+        self.assertEqual(q.settle_frames(v, 2.0), 4)
         self.assertIsNone(q.settle_frames([30, 41, 30], 0))
         self.assertIsNone(q.settle_frames(v, 2, threshold=50))
 

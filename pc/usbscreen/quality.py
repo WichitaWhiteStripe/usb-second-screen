@@ -52,7 +52,9 @@ def psnr(a, b):
 
 
 def crop(plane, width, x, y, w, h):
-    """从宽 width 的平面里取矩形。"""
+    """从宽 width 的平面里取矩形；越界（含负坐标）抛 ValueError。"""
+    if width <= 0 or w < 0 or h < 0 or x < 0 or y < 0 or x + w > width or (y + h) * width > len(plane):
+        raise ValueError(f"矩形越界：x={x} y={y} w={w} h={h}，平面宽 {width}、共 {len(plane)} 字节")
     return b"".join(plane[(y + r) * width + x:(y + r) * width + x + w] for r in range(h))
 
 
@@ -61,7 +63,9 @@ def line_contrast(plane, w, h, axis, full=False):
 
     axis="rows"：横线（一行亮一行暗）；"cols"：竖线；"checker"：1 像素棋盘格。满量程：有限范围 219，全范围 255。
     """
-    if w % 2 or h % 2 or len(plane) != w * h:
+    if axis not in ("rows", "cols", "checker"):
+        raise ValueError(f"axis 只能是 rows、cols、checker：{axis!r}")
+    if w <= 0 or h <= 0 or w % 2 or h % 2 or len(plane) != w * h:
         raise ValueError(f"平面大小不对：{w}x{h}，{len(plane)} 字节")
     a = b = 0
     for r in range(h):
@@ -84,7 +88,11 @@ def classify_bars(samples, bars):
     """samples：各色条上量到的 (Y, Cb, Cr)；bars：对应的源 RGB。
 
     返回 [(最大偏差, 矩阵, 是否全范围), …]，偏差小的在前：第一项就是码流实际用的矩阵和范围。
+    调用方要看 ranked[1][0]（次优误差）：最优与次优误差相等（或差得很小）时应视为判不出。
+    samples 与 bars 长度不等或为空抛 ValueError。
     """
+    if not samples or len(samples) != len(bars):
+        raise ValueError(f"色条数量对不上：{len(samples)} 个样本、{len(bars)} 条色条")
     out = []
     for matrix, full in COMBOS:
         err = max(max(abs(m - e) for m, e in zip(s, ycbcr(*rgb, matrix, full))) for s, rgb in zip(samples, bars))
@@ -101,6 +109,8 @@ def nv12_split(data, w, h):
 
 def patch_mean(y_plane, c_plane, w, cx, cy, size=8):
     """以 (cx, cy) 为中心、边长 2*size 的方块里 (Y, Cb, Cr) 的均值（四舍五入）。cx、cy 向下取偶，size 用偶数。"""
+    if size <= 0 or size % 2:
+        raise ValueError(f"size 要是正偶数：{size}")
     cx, cy = cx // 2 * 2, cy // 2 * 2
     ys = crop(y_plane, w, cx - size, cy - size, 2 * size, 2 * size)
     cs = crop(c_plane, w, cx - size, (cy - size) // 2, 2 * size, size)
@@ -125,7 +135,7 @@ def settle_frames(values, start, threshold=40.0):
 
     start 那一帧就达标返回 0；直到末尾都没稳住返回 None。
     """
-    tail = values[start:]
+    tail = values[int(start):]
     last_bad = max((i for i, v in enumerate(tail) if v < threshold), default=-1)
     return None if last_bad == len(tail) - 1 else last_bad + 1
 
