@@ -714,5 +714,28 @@ class ProbeTest(Base):
         self.assertIn("会话结束：测量完成", self.log_text())
 
 
+class ModeTest(Base):
+    def test_native_mode_config_carries_size_color_and_starts_at_30(self):
+        self.start(size=(2048, 1536), fps_top=30, color=(1, 0))
+        vconn, vreader = self.ipad.wait("video", 1)
+        cfg = p.unpack_config(read(vconn, vreader, 1)[0][1])
+        self.assertEqual(cfg[:6], (1, 2048, 1536, 30, 1, 0))
+        self.assertEqual(self.cmds, [30])
+
+    def test_serious_thermal_does_not_restart_encoder_in_native_mode(self):
+        self.start(size=(2048, 1536), fps_top=30)
+        ctl, _ = self.ipad.wait("control", 1)
+        self.ack_all(1)                                   # 帧都有回报，不会因积压重来
+        ctl.sendall(p.encode(p.STATS, json.dumps({"inflight_max": 4, "thermal": 2}).encode()))
+        self.assertTrue(self.wait_log("'thermal': 2"))
+        ctl.sendall(p.encode(p.STATS, json.dumps({"inflight_max": 4, "thermal": 3}).encode()))
+        self.assertTrue(self.wait_log("'thermal': 3"))
+        time.sleep(0.3)
+        self.assertEqual(self.cmds, [30])
+        self.assertNotIn("重启编码器", self.log_text())
+        self.assertEqual(self.log_text().count("已经是 30 帧，不再降帧率"), 1)   # 提醒一次，一分钟内不重复
+        self.assertIn("iPad 发热状态 2：已经是 30 帧", self.log_text())
+
+
 if __name__ == "__main__":
     unittest.main()

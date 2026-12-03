@@ -12,7 +12,7 @@ import threading
 import time
 
 from . import control, protocol, video
-from .backpressure import Backpressure, FpsPolicy
+from .backpressure import Backpressure, FpsPolicy, Throttle
 from .clock import now_us
 from .measure import SecondStats
 
@@ -23,13 +23,16 @@ class Session:
     SNDBUF = 128 * 1024  # 画面连接的系统发送缓冲设小，积压留在本进程里看得见
 
     def __init__(self, ctl, open_conn, video_cmd, log, *, session_id, build="dev",
-                 source_factory=video.VideoSource, size=(1600, 1200), tap=None, probe=None):
+                 source_factory=video.VideoSource, size=(1600, 1200), tap=None, probe=None,
+                 fps_top=60, adaptive_fps=True, color=(0, 0)):
         self.ctl, self.open_conn, self.video_cmd, self.log = ctl, open_conn, video_cmd, log
         self.session_id, self.build, self.source_factory, self.size = session_id, build, source_factory, size
         self.tap = tap if tap is not None else video.StreamTap(None)
         self.probe = probe
         self.stats = ctl.stats
-        self.bp, self.fps = Backpressure(), FpsPolicy()
+        self.bp, self.fps = Backpressure(), FpsPolicy(fps_top, adaptive_fps)
+        self.color = color              # 画面配置消息里的 (色彩矩阵, 范围)
+        self._hot_note = Throttle(60)   # 已经是最低帧率还发热：每分钟最多提一次
         self.epoch = 0
         self.realigns = 0
         self.paused = False
@@ -121,6 +124,8 @@ class Session:
                     changed, fps, epoch = self.fps.on_stats(inflight, thermal, time.monotonic()), self.fps.fps, self.epoch
                 if changed:
                     self.cut(REFRESH, f"iPad 发热状态 {thermal}，帧率降到 {fps}", epoch)
+                elif thermal >= FpsPolicy.THERMAL_SERIOUS and fps <= FpsPolicy.LOW and self._hot_note.ok(time.monotonic()):
+                    self.log(f"iPad 发热状态 {thermal}：已经是 {fps} 帧，不再降帧率")
 
     def on_measure_result(self, payload):
         r = protocol.unpack_luma(payload)
@@ -251,7 +256,8 @@ class Session:
                     if seq == 0:
                         if not (idr and sps and pps):
                             continue  # 每个世代的第一帧必须是完整帧
-                        slot.put((None, 0, protocol.pack_config(epoch, self.size[0], self.size[1], fps, 0, 0, sps, pps)))
+                        slot.put((None, 0, protocol.pack_config(epoch, self.size[0], self.size[1], fps,
+                                                                 self.color[0], self.color[1], sps, pps)))
                         self.log(f"世代 {epoch}：{fps} 帧，启动到首帧 {(time.monotonic() - t_start) * 1000:.0f} ms")
                     if self._blocked:
                         with self._lock:
@@ -334,11 +340,14 @@ def _close(sock):
 
 
 def run_session(open_conn, video_cmd, rect, log, *, hook=None, source_factory=video.VideoSource,
-                size=(1600, 1200), build="dev", tap=None, probe=None, current_pos=None):
+                size=(1600, 1200), build="dev", tap=None, probe=None, current_pos=None,
+                fps_top=60, adaptive_fps=True, color=(0, 0)):
     """连上 iPad 跑一次会话，直到控制连接结束。
 
     open_conn()：返回一条连到 iPad 27100 端口的新连接（控制连接和每个世代的画面连接都用它开）。
     video_cmd(fps)：返回 ffmpeg 命令行。
+    fps_top：这种模式的最高帧率（smooth 60、native 30）；adaptive_fps=False 时帧率永远不变（回放实验用）。
+    color：画面配置消息里的 (色彩矩阵, 范围)。
     current_pos(rect)：返回当前鼠标位置 (x, y, 是否在虚拟屏内) 或 None；连上后先发一次，iPad 不用等鼠标动才有光标。
     不给 hook 时它和钩子一起取自 cursor 模块；给了 hook（测试）就只在显式给了 current_pos 时才取。
     返回值："old-app"（iPad 上是没有握手的旧版 App）、"version"（协议版本不一致）、
@@ -361,7 +370,8 @@ def run_session(open_conn, video_cmd, rect, log, *, hook=None, source_factory=vi
     log(f"握手完成，会话 {session_id}，iPad：{hello}")
     ctl = control.ControlChannel(sock, reader, pending, log, {}, SecondStats())
     s = Session(ctl, open_conn, video_cmd, log, session_id=session_id, build=build,
-                source_factory=source_factory, size=size, tap=tap, probe=probe)
+                source_factory=source_factory, size=size, tap=tap, probe=probe,
+                fps_top=fps_top, adaptive_fps=adaptive_fps, color=color)
     if hook is None:
         from . import cursor  # 延迟导入：cursor 在导入时要用 ctypes.windll，非 Windows 上会失败
         hook = cursor.run_hook

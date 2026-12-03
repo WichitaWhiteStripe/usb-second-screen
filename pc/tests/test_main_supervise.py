@@ -240,6 +240,83 @@ class SuperviseTest(unittest.TestCase):
         self.go(probe=object())
         self.assertEqual(len(self.calls), 1)
 
+    # ---- 里程碑 2：两种模式 ----
+    def test_native_mode_finds_2048x1536_and_runs_session_at_30(self):
+        self.a.mode = "native"
+        found = []
+        self.go(rect=(1920, 0, 3968, 1536), find={"side_effect": lambda f, w, h: found.append((w, h)) or 1})
+        _, kw, cmd, _ = self.calls[0]
+        self.assertEqual(found[0], (2048, 1536))
+        self.assertEqual((kw["size"], kw["fps_top"], kw["color"]), ((2048, 1536), 30, (0, 0)))
+        self.assertTrue(any("模式 native：2048x1536，30 帧，截屏路径 cpu，编码参数 默认" in l for l in self.logs), self.logs)
+
+    def test_default_mode_is_smooth_60(self):
+        self.go()
+        self.assertEqual(self.calls[0][1]["fps_top"], 60)
+        self.assertTrue(any("模式 smooth：1600x1200，60 帧" in l for l in self.logs))
+
+    def test_capture_and_enc_args_reach_the_ffmpeg_command(self):
+        self.a.capture, self.a.enc_args = "cpu709", "-rc qvbr -qvbr_quality_level 22"
+        self.go()
+        self.assertEqual(self.calls[0][1]["color"], (1, 0))        # 画面配置里的色彩跟着截屏路径走
+        cmd = self.calls[0][2]
+        self.assertIn("ddagrab=output_idx=1:framerate=30:draw_mouse=0,hwdownload,format=bgra,"
+                      "scale=out_color_matrix=bt709:out_range=limited,format=nv12", cmd)
+        self.assertIn(video.COLOR_TAG + ",dump_extra", cmd)
+        i = cmd.index("h264_amf")
+        self.assertEqual(cmd[i + 1:i + 5], ["-rc", "qvbr", "-qvbr_quality_level", "22"])
+        self.assertTrue(any("截屏路径 cpu709，编码参数 -rc qvbr -qvbr_quality_level 22，色彩 (1, 0)" in l for l in self.logs))
+
+    def test_switch_changes_display_mode_then_looks_up_the_new_rect(self):
+        self.a.mode, self.a.switch = "native", True
+        order = []
+        display = types.SimpleNamespace(ensure_mode=lambda w, h, log: order.append(("ensure", w, h)) or True,
+                                        scale_percent=lambda rect: None)
+        cursor = types.SimpleNamespace(monitor_rect=lambda w, h: order.append(("rect", w, h)) or (1920, 0, 3968, 1536))
+        with mock.patch.dict(sys.modules, {"usbscreen.display": display, "usbscreen.cursor": cursor}), \
+                mock.patch.object(usbscreen, "display", display, create=True), \
+                mock.patch.object(usbscreen, "cursor", cursor, create=True), \
+                mock.patch.object(m, "DISPLAY_SETTLE_S", 0.01):
+            self.go(rect=(1920, 0, 3520, 1200), find={"side_effect": lambda f, w, h: order.append(("find", w, h)) or 1})
+        self.assertEqual(order[:3], [("ensure", 2048, 1536), ("find", 2048, 1536), ("rect", 2048, 1536)])
+        self.assertEqual(self.calls[0][3], (1920, 0, 3968, 1536))   # 切了分辨率，传进来的旧矩形不再用
+
+    def test_switch_is_attempted_once_per_start_even_if_it_fails(self):
+        self.a.switch = True
+        attempts = []
+
+        def ensure(w, h, log):
+            attempts.append((w, h))
+            raise RuntimeError("把虚拟屏切到 1600x1200 失败：试切时 ChangeDisplaySettingsEx 返回 -2。……加 --keep-display 启动")
+
+        display = types.SimpleNamespace(ensure_mode=ensure, scale_percent=lambda rect: None)
+        with mock.patch.dict(sys.modules, {"usbscreen.display": display}), \
+                mock.patch.object(usbscreen, "display", display, create=True), \
+                mock.patch.object(m, "SCREEN_RETRY_S", 0.05):
+            self.go()
+        self.assertEqual(attempts, [(1600, 1200)])                  # 只主动切一次；之后的重试只找屏
+        self.assertEqual(sum("重试" in l and "--keep-display" in l for l in self.logs), 1)
+        self.assertTrue(any("本次启动不再尝试切分辨率" in l for l in self.logs), self.logs)
+        self.assertEqual(len(self.calls), 1)                        # 屏本来就在，第二轮找到了，会话照常开始
+
+    def test_scale_is_logged_with_a_hint_when_it_differs_from_the_mode(self):
+        self.a.mode = "native"
+        for scale, want in ((200, "色彩 (0, 0)，缩放 200%"),
+                            (150, "缩放 150%（native 模式建议 200%，在「设置 → 系统 → 屏幕」里改）")):
+            self.setUp()
+            self.a.mode = "native"
+            display = types.SimpleNamespace(scale_percent=lambda rect, s=scale: s)
+            with mock.patch.dict(sys.modules, {"usbscreen.display": display}), \
+                    mock.patch.object(usbscreen, "display", display, create=True):
+                self.go(rect=(1920, 0, 3968, 1536))
+            line = next(l for l in self.logs if l.startswith("模式 native"))
+            self.assertTrue(line.endswith(want), line)
+
+    def test_without_switch_flag_display_module_is_not_touched(self):
+        with mock.patch.dict(sys.modules, {"usbscreen.display": None}):   # 一导入就报错
+            self.go()
+        self.assertEqual(len(self.calls), 1)
+
 
 class LogFormatTest(unittest.TestCase):
     def test_log_line_has_millisecond_timestamp(self):

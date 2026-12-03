@@ -1,12 +1,14 @@
 import argparse
 import os
+import shlex
 import socket
 import sys
 import threading
 import time
 
-WIDTH, HEIGHT, PORT = 1600, 1200, 27100
+PORT = 27100
 SCREEN_RETRY_S = 10  # 找不到虚拟屏时的重试间隔
+DISPLAY_SETTLE_S = 2  # 切了分辨率之后等桌面重新排好
 
 
 _sink = None  # measure latency 用：把日志行也收下来，测完交给 summarize
@@ -26,6 +28,20 @@ def reconfigure_output():
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 
+def _scale_note(mode, rect):
+    """日志里「缩放」那一小段：当前缩放；和这种模式的建议值不一样时提醒一句。读不到（非 Windows）返回空串。"""
+    try:
+        from . import display
+        scale = display.scale_percent(rect)
+    except Exception:
+        return ""
+    if scale is None:
+        return ""
+    if scale == mode.scale:
+        return f"，缩放 {scale}%"
+    return f"，缩放 {scale}%（{mode.name} 模式建议 {mode.scale}%，在「设置 → 系统 → 屏幕」里改）"
+
+
 def supervise(a, rect=None, probe=None, stop=None):
     """一直跑：等设备 → 连 → 跑会话 → 断了按退避间隔再连。probe 做完或 stop 置位后返回。
 
@@ -36,14 +52,28 @@ def supervise(a, rect=None, probe=None, stop=None):
     from . import session, usbmux, video
     from .backpressure import Throttle, retry_delay
     stop = stop or threading.Event()
+    mode = video.MODES[getattr(a, "mode", "smooth")]
+    capture = getattr(a, "capture", None) or video.CAPTURE
+    enc_args = shlex.split(a.enc_args) if getattr(a, "enc_args", None) else None
+    width, height = mode.width, mode.height
+    switch = getattr(a, "switch", False)  # 只有真正要推画面的子命令才改显示模式
 
     out = None
     while out is None and not stop.is_set():
         try:
-            out = video.find_output(a.ffmpeg, WIDTH, HEIGHT)
+            if switch:
+                switch = False  # 每次启动只主动切一次：切不成也不再试，之后的重试只找屏，免得反复折腾使用者的屏幕
+                from . import display
+                try:
+                    if display.ensure_mode(width, height, log):
+                        rect = None                   # 分辨率变了，原来的桌面矩形作废
+                        stop.wait(DISPLAY_SETTLE_S)   # 等桌面重新排好再找屏
+                except RuntimeError as e:
+                    log(f"{e}；本次启动不再尝试切分辨率，按现在的分辨率找屏，找不到每 {SCREEN_RETRY_S:g} 秒重试")
+            out = video.find_output(a.ffmpeg, width, height)
             if rect is None:
                 from . import cursor
-                rect = cursor.monitor_rect(WIDTH, HEIGHT)
+                rect = cursor.monitor_rect(width, height)
         except RuntimeError as e:
             out = None
             log(f"{e}，每 {SCREEN_RETRY_S:g} 秒重试")
@@ -51,6 +81,8 @@ def supervise(a, rect=None, probe=None, stop=None):
     if stop.is_set():
         return
     log(f"虚拟屏 ddagrab output_idx={out}，桌面矩形 {rect}")
+    log(f"模式 {mode.name}：{width}x{height}，{mode.fps} 帧，截屏路径 {capture}，"
+        f"编码参数 {' '.join(enc_args) if enc_args else '默认'}，色彩 {video.path_color(capture)}{_scale_note(mode, rect)}")
     tap = video.StreamTap(a.dump_dir, record=a.record)
     watcher = usbmux.DeviceWatcher()
     watcher.start()
@@ -113,9 +145,10 @@ def supervise(a, rect=None, probe=None, stop=None):
             cur["dev"] = dev
             try:
                 result = session.run_session(lambda: open_conn(dev),
-                                             lambda fps: video.ffmpeg_cmd(a.ffmpeg, out, fps=fps),
-                                             rect, session_log, size=(WIDTH, HEIGHT), build=build, tap=tap,
-                                             probe=probe)
+                                             lambda fps: video.ffmpeg_cmd(a.ffmpeg, out, fps=fps, capture=capture,
+                                                                          enc_args=enc_args),
+                                             rect, session_log, size=(width, height), build=build, tap=tap,
+                                             probe=probe, fps_top=mode.fps, color=video.path_color(capture))
             except (ConnectionError, OSError) as e:
                 if stop.is_set():
                     break
@@ -147,13 +180,41 @@ def supervise(a, rect=None, probe=None, stop=None):
         watcher.join(2)
 
 
+def probe_screens(a, mode, cursor, display):
+    """probe：只看不改。先列出所有已接入的显示器，再看虚拟屏，最后找这种模式对应的截屏序号；哪一步不成都接着往下报。"""
+    from . import video
+    for name, adapter, (w, h, hz) in display.list_displays():
+        log(f"显示器 {name}（{adapter}）：{w}x{h}@{hz}")
+    try:
+        name, current, modes = display.find_virtual()
+        log(f"虚拟屏 {name}：当前 {current[0]}x{current[1]}@{current[2]}，"
+            f"模式表里有 2048x1536：{any(m[:2] == (2048, 1536) for m in modes)}，有 1600x1200：{any(m[:2] == (1600, 1200) for m in modes)}")
+    except RuntimeError as e:
+        log(str(e))
+    try:
+        rect = cursor.monitor_rect(mode.width, mode.height)
+        log(f"{mode.name} 模式（{mode.width}x{mode.height}）的桌面矩形 {rect}{_scale_note(mode, rect)}")
+        log(f"虚拟屏 ddagrab output_idx={video.find_output(a.ffmpeg, mode.width, mode.height)}")
+    except RuntimeError as e:
+        log(f"{e}（虚拟屏现在不是 {mode.name} 模式的分辨率；换 --mode 再看，或让 run 去切）")
+
+
+DEFAULT_MODE = "smooth"  # 使用者选定过渡方案后改这里（里程碑 2 任务 15）
+
+
 def main(argv=None):
+    from . import video  # 只用它的两张表（模式、截屏路径）；不碰 Windows 接口
     reconfigure_output()
     ap = argparse.ArgumentParser(prog="usbscreen")
     ap.add_argument("command", choices=["run", "probe", "measure", "summarize"])
     ap.add_argument("arg", nargs="?", help="measure 后跟 timer、chart 或 latency；summarize 后跟日志文件路径")
     ap.add_argument("--ffmpeg", default=r"bin\ffmpeg.exe")
-    ap.add_argument("--scale", type=int, default=150, help="measure chart：虚拟屏的 Windows 缩放百分比")
+    ap.add_argument("--mode", choices=["smooth", "native"], default=DEFAULT_MODE,
+                    help="smooth：1600×1200 的 60 帧；native：iPad 原生 2048×1536 的 30 帧")
+    ap.add_argument("--keep-display", action="store_true", help="不切换虚拟屏的分辨率（分辨率不对就等着）")
+    ap.add_argument("--capture", choices=sorted(video.CAPTURES), help="截屏到编码器的路径（实验用，默认见 video.CAPTURE）")
+    ap.add_argument("--enc-args", help='替换默认编码参数（实验用），例如 "-usage ultralowlatency -rc cbr -b:v 15M"')
+    ap.add_argument("--scale", type=int, help="measure chart：虚拟屏的 Windows 缩放百分比（不写就读系统当前值）")
     ap.add_argument("--flips", type=int, default=200, help="measure latency：要配成多少次翻转")
     ap.add_argument("--dump-dir", default="decode-dumps", help="iPad 报解码错误时，出错前 2 秒的码流存到这里")
     ap.add_argument("--record", action="store_true", help="另把每个世代的完整码流写到 --dump-dir（排查解码错误时用）")
@@ -165,11 +226,22 @@ def main(argv=None):
         with open(a.arg, encoding="utf-8", errors="replace") as f:
             print(measure.format_summary(measure.summarize_log(f)))
         return
+    a.switch = not a.keep_display
     if a.command == "run":
         supervise(a)  # 虚拟屏和桌面矩形在 supervise 里找，找不到每 10 秒重试
         return
-    from . import cursor  # 以下都要 Windows：延迟导入，别的平台跑测试时不报错
-    rect = cursor.monitor_rect(WIDTH, HEIGHT)
+    from . import cursor, display  # 以下都要 Windows：延迟导入，别的平台跑测试时不报错
+    mode = video.MODES[a.mode]
+    if a.command == "probe":
+        return probe_screens(a, mode, cursor, display)
+    if a.switch and a.command == "measure" and a.arg == "latency":
+        # 自己推画面的测量：先把虚拟屏切到这种模式的分辨率，窗口才能按它铺满
+        try:
+            if display.ensure_mode(mode.width, mode.height, log):
+                time.sleep(DISPLAY_SETTLE_S)
+        except RuntimeError as e:
+            log(f"{e}；本次启动不再尝试切分辨率")
+    rect = cursor.monitor_rect(mode.width, mode.height)
     if a.command == "measure":
         if a.arg not in ("timer", "chart", "latency"):
             ap.error("measure 后面要跟 timer、chart 或 latency")
@@ -177,7 +249,9 @@ def main(argv=None):
         if a.arg == "timer":
             measure_ui.run_timer(rect, cursor.primary_size())
         elif a.arg == "chart":
-            measure_ui.run_chart(rect, a.scale)
+            scale = a.scale or display.scale_percent(rect) or 150
+            log(f"测试图：{mode.width}x{mode.height}，缩放 {scale}%")
+            measure_ui.run_chart(rect, scale)
         else:
             from . import clock, measure, probe as probe_mod
             global _sink
@@ -190,10 +264,6 @@ def main(argv=None):
             t.join(5)
             print(pr.report(), flush=True)
             print(measure.format_summary(measure.summarize_log(_sink)), flush=True)
-        return
-    if a.command == "probe":
-        from . import video
-        log(f"虚拟屏 ddagrab output_idx={video.find_output(a.ffmpeg, WIDTH, HEIGHT)}，桌面矩形 {rect}")
         return
 
 

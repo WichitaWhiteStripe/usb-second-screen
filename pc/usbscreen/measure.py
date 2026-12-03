@@ -36,6 +36,7 @@ class SecondStats:
 
 
 _LINE = re.compile(r"^\d\d:\d\d:\d\d(?:\.\d{3})? (iPad|PC) (\{.*\})\s*$")
+_MODE = re.compile(r"模式 (\w+)：(\d+)x(\d+)，(\d+) 帧")
 _EVENT = re.compile(r"(重新对齐（第 \d+ 次）|(?:恢复|连接)[^：]*：(?:光标确认|首帧显示) \d+ ms|iPad 要完整帧：|会话结束：)")
 
 
@@ -52,6 +53,9 @@ def parse_log(lines):
         if not m:
             if _EVENT.search(line):
                 pc.setdefault("events", []).append(line.strip())
+            mode = _MODE.search(line)
+            if mode:
+                pc.setdefault("modes", []).append(f"{mode.group(1)} {mode.group(2)}x{mode.group(3)} {mode.group(4)} 帧")
             continue
         try:
             d = ast.literal_eval(m.group(2)) if m.group(1) == "iPad" else json.loads(m.group(2))
@@ -81,6 +85,7 @@ def summarize_log(lines):
     rtt, o2p, unacked, events = pc.get("rtt_ms", []), pc.get("out2present_ms", []), pc.get("unacked", []), pc.get("events", [])
     t0, t1, t2, gap = col("ticks0"), col("ticks1"), col("ticks2p"), col("gap_max")
     ticks = sum(t0) + sum(t1) + sum(t2)
+    step2, modes = col("ticks_step2"), pc.get("modes", [])
     cur50, cur95 = col("cursor_ms_p50"), col("cursor_ms_p95")
     return {
         "rtt_n": len(rtt), "rtt_ms_p50": percentile(rtt, 50), "rtt_ms_p99": percentile(rtt, 99),
@@ -91,6 +96,9 @@ def summarize_log(lines):
         "realigns": sum(1 for e in events if "重新对齐（第" in e),
         "keyframe_requests": sum(1 for e in events if "iPad 要完整帧：" in e),
         "one_frame_tick_ratio": round(sum(t1) / ticks, 4) if ticks else None,
+        # 30 帧模式的节奏：理想是每两个刷新周期恰好一帧，分母是「周期数的一半」
+        "two_tick_ratio": round(sum(step2) / (ticks / 2), 4) if ticks and step2 else None,
+        "mode": "、".join(dict.fromkeys(modes)) if modes else None,
         "ticks0": sum(t0), "ticks2p": sum(t2),
         "gap_max": max(gap) if gap else None, "stall_seconds": sum(1 for v in gap if v >= 3),
         "inflight_max": max(col("inflight_max"), default=None),
@@ -102,6 +110,7 @@ def summarize_log(lines):
         "fps_median": statistics.median(fps) if fps else None,
         "fps_min": min(fps) if fps else None,
         "fps_below_58": sum(1 for v in fps if v < 58),
+        "fps_below_28": sum(1 for v in fps if v < 28),
         "decode_errors": sum(errs), "error_seconds": sum(1 for v in errs if v > 0),
         "decode_ms_avg_median": statistics.median(avg) if avg else None,
         "decode_ms_max": max(mx) if mx else None,
@@ -119,8 +128,10 @@ def summarize_log(lines):
 
 
 LABELS = [
+    ("mode", "模式（日志里出现过的）"),
     ("lines_read", "读到的日志行数"), ("lines_bad", "格式不对被跳过的统计行"), ("ipad_seconds", "iPad 统计的秒数"),
     ("fps_median", "解码帧率中位"), ("fps_min", "解码帧率最低"), ("fps_below_58", "帧率低于 58 的秒数"),
+    ("fps_below_28", "帧率低于 28 的秒数（30 帧模式看这项）"),
     ("decode_errors", "解码错误合计"), ("error_seconds", "有解码错误的秒数"),
     ("decode_ms_avg_median", "每帧解码耗时中位 ms"), ("decode_ms_max", "最长单帧解码 ms"),
     ("slow20_seconds", "含 >20 ms 慢帧的秒数"), ("slow33_seconds", "含 >33 ms 慢帧的秒数"),
@@ -137,7 +148,8 @@ LABELS = [
     ("out2present_ms_p50", "编码输出→提交显示 ms 中位"), ("out2present_ms_p95", "编码输出→提交显示 ms 95%"),
     ("out2present_ms_p99", "编码输出→提交显示 ms 99%"), ("unacked_max", "未确认帧数 最大"),
     ("realigns", "重新对齐次数"), ("keyframe_requests", "iPad 要完整帧次数"),
-    ("one_frame_tick_ratio", "恰好一帧新画面的刷新周期占比"), ("ticks0", "没有新帧的刷新周期数"),
+    ("one_frame_tick_ratio", "恰好一帧新画面的刷新周期占比"),
+    ("two_tick_ratio", "每两个刷新周期恰好一帧的占比（30 帧模式看这项）"), ("ticks0", "没有新帧的刷新周期数"),
     ("ticks2p", "有两帧以上新帧的刷新周期数"), ("gap_max", "连续没有新帧的最长周期数"),
     ("stall_seconds", "出现 ≥3 个周期没有新帧的秒数"), ("inflight_max", "在解码中的帧数 最大"),
     ("cursor_ms_p50_median", "光标带内延迟 ms 中位（各秒中位的中位）"),

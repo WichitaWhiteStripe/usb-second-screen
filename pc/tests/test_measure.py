@@ -149,5 +149,27 @@ class SummarizeM1Test(unittest.TestCase):
         self.assertEqual(s["realigns"], 0)
 
 
+class ModeAwareSummaryTest(unittest.TestCase):
+    LOG = ["15:00:00.000 模式 native：2048x1536，30 帧，截屏路径 cpu，编码参数 默认，色彩 (0, 0)",
+           "15:00:01.000 iPad {'decode_fps': 30, 'ticks0': 30, 'ticks1': 30, 'ticks2p': 0, 'ticks_step2': 29, 'gap_max': 1}",
+           "15:00:02.000 iPad {'decode_fps': 27, 'ticks0': 33, 'ticks1': 27, 'ticks2p': 0, 'ticks_step2': 22, 'gap_max': 3}",
+           "15:00:03.000 模式 native：2048x1536，30 帧，截屏路径 cpu，编码参数 默认，色彩 (0, 0)"]
+
+    def test_mode_and_two_tick_ratio(self):
+        s = measure.summarize_log(self.LOG)
+        self.assertEqual(s["mode"], "native 2048x1536 30 帧")
+        self.assertEqual(s["two_tick_ratio"], 0.85)          # (29 + 22) / (120 / 2)
+        self.assertEqual(s["one_frame_tick_ratio"], 0.475)
+        self.assertEqual((s["fps_below_58"], s["fps_below_28"]), (2, 1))
+        text = measure.format_summary(s)
+        self.assertIn("模式（日志里出现过的）: native 2048x1536 30 帧", text)
+        self.assertIn("每两个刷新周期恰好一帧的占比（30 帧模式看这项）: 0.85", text)
+
+    def test_old_log_has_no_mode_and_no_two_tick_ratio(self):
+        s = measure.summarize_log(["15:00:01.000 iPad {'decode_fps': 60, 'ticks0': 0, 'ticks1': 60, 'ticks2p': 0}"])
+        self.assertIsNone(s["mode"])
+        self.assertIsNone(s["two_tick_ratio"])
+
+
 if __name__ == "__main__":
     unittest.main()
