@@ -1,7 +1,7 @@
 """消息格式：类型 u8 + 长度 u32 大端 + 内容。"""
 import struct
 
-CURSOR, PING, VIDEO, STATS = 1, 2, 4, 5
+CURSOR, PING, VIDEO, STATS, KEYFRAME = 1, 2, 4, 5, 9
 _HEADER = struct.Struct(">BI")
 
 

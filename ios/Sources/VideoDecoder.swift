@@ -6,6 +6,11 @@ import QuartzCore
 /// Annex-B 帧 → 硬件异步解码 → 回调交出画面。统计在回调线程累加，读写用锁保护。
 final class VideoDecoder {
     var onFrame: ((CVImageBuffer) -> Void)?
+    /// 解码器需要一个完整帧（IDR）才能恢复；最多每 500ms 调用一次
+    var onNeedKeyframe: (() -> Void)?
+    private var waitingForIDR = true  // 受 statsLock 保护：丢弃非 IDR 直到一个含 IDR 的访问单元解码成功
+    private var lastRequest = 0.0
+    private var dropped = 0, lastError: OSStatus = 0
     private let statsLock = NSLock()
     private var frames = 0, errors = 0, msTotal = 0.0, msMax = 0.0
     private var sps: Data?, pps: Data?
@@ -13,9 +18,27 @@ final class VideoDecoder {
     private var session: VTDecompressionSession?
     private var sessionInvalid = false
 
-    func takeStats() -> (fps: Int, errors: Int, avgMs: Double, maxMs: Double) {
-        statsLock.lock(); defer { frames = 0; errors = 0; msTotal = 0; msMax = 0; statsLock.unlock() }
-        return (frames, errors, frames > 0 ? msTotal / Double(frames) : 0, msMax)
+    func takeStats() -> (fps: Int, errors: Int, avgMs: Double, maxMs: Double, dropped: Int, lastError: Int) {
+        statsLock.lock(); defer { frames = 0; errors = 0; msTotal = 0; msMax = 0; dropped = 0; statsLock.unlock() }
+        return (frames, errors, frames > 0 ? msTotal / Double(frames) : 0, msMax, dropped, Int(lastError))
+    }
+
+    /// 进入「等 IDR」状态（可带错误码），并按 500ms 限频请求关键帧
+    private func enterWaiting(error: OSStatus = 0) {
+        statsLock.lock()
+        waitingForIDR = true
+        if error != 0 { lastError = error }
+        statsLock.unlock()
+        requestKeyframeIfDue()
+    }
+
+    private func requestKeyframeIfDue() {
+        let now = CACurrentMediaTime()
+        statsLock.lock()
+        let due = now - lastRequest >= 0.5
+        if due { lastRequest = now }
+        statsLock.unlock()
+        if due { onNeedKeyframe?() }
     }
 
     private func record(ok: Bool, ms: Double) {
@@ -43,18 +66,26 @@ final class VideoDecoder {
 
     func decode(accessUnit: Data) {
         var slices: [Data] = []
+        var hasIDR = false
         for nal in VideoDecoder.splitNALs(accessUnit) {
             switch nal[nal.startIndex] & 0x1F {
             case 7: if nal != sps { sps = nal; format = nil }
             case 8: if nal != pps { pps = nal; format = nil }
-            case 1, 5: slices.append(nal)
+            case 1: slices.append(nal)
+            case 5: slices.append(nal); hasIDR = true
             default: break
             }
         }
         statsLock.lock(); let invalid = sessionInvalid; sessionInvalid = false; statsLock.unlock()
         if invalid { format = nil }
-        if format == nil { rebuildSession() }
+        if format == nil { rebuildSession(); enterWaiting() }
         guard let session = session, let format = format, !slices.isEmpty else { return }
+        statsLock.lock(); let waiting = waitingForIDR; statsLock.unlock()
+        if waiting && !hasIDR {
+            statsLock.lock(); dropped += 1; statsLock.unlock()
+            requestKeyframeIfDue()
+            return
+        }
         var avcc = Data()
         for s in slices { var l = UInt32(s.count).bigEndian; avcc.append(Data(bytes: &l, count: 4)); avcc.append(s) }
         var block: CMBlockBuffer?
@@ -75,15 +106,18 @@ final class VideoDecoder {
             guard let self = self else { return }
             if status == noErr, let image = image {
                 self.record(ok: true, ms: (CACurrentMediaTime() - t0) * 1000)
+                if hasIDR { self.statsLock.lock(); self.waitingForIDR = false; self.statsLock.unlock() }
                 self.onFrame?(image)
             } else {
                 if status == kVTInvalidSessionErr { self.statsLock.lock(); self.sessionInvalid = true; self.statsLock.unlock() }
                 self.record(ok: false, ms: 0)
+                self.enterWaiting(error: status)
             }
         }
         if st != noErr {
             record(ok: false, ms: 0)
             if st == kVTInvalidSessionErr { self.format = nil }  // 下一个访问单元重建会话
+            enterWaiting(error: st)
         }
     }
 

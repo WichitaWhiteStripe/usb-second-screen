@@ -1,6 +1,6 @@
 import Foundation
 
-enum MsgType: UInt8 { case cursor = 1, ping = 2, video = 4, stats = 5 }
+enum MsgType: UInt8 { case cursor = 1, ping = 2, video = 4, stats = 5, keyframe = 9 }
 
 protocol ServerDelegate: AnyObject {
     func serverStateChanged(_ text: String)
@@ -79,6 +79,7 @@ final class Server {
                 setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
                 writeLock.lock(); clientFD = fd; writeLock.unlock()
                 delegate?.serverStateChanged("")
+                send(type: .keyframe, payload: Data())  // 新连接一上来就要完整帧
                 readLoop(fd)
                 writeLock.lock(); close(fd); clientFD = -1; writeLock.unlock()
                 delegate?.serverStateChanged("连接断开，等待电脑重连")

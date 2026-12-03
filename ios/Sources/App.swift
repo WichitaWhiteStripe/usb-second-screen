@@ -42,6 +42,7 @@ final class ViewController: UIViewController, ServerDelegate {
         status.text = "启动中"
         view.addSubview(status)
         decoder.onFrame = { [weak self] image in self?.enqueue(image) }
+        decoder.onNeedKeyframe = { [weak self] in self?.server.send(type: .keyframe, payload: Data()) }
         server.delegate = self
         server.start()
         let link = CADisplayLink(target: self, selector: #selector(tick))
@@ -60,7 +61,7 @@ final class ViewController: UIViewController, ServerDelegate {
         guard now - lastStats >= 1 else { return }
         lastStats = now
         let s = decoder.takeStats()
-        let json = String(format: "{\"decode_fps\":%d,\"decode_errors\":%d,\"decode_ms_avg\":%.2f,\"decode_ms_max\":%.2f}", s.fps, s.errors, s.avgMs, s.maxMs)
+        let json = String(format: "{\"decode_fps\":%d,\"decode_errors\":%d,\"decode_ms_avg\":%.2f,\"decode_ms_max\":%.2f,\"dropped\":%d,\"last_error\":%d}", s.fps, s.errors, s.avgMs, s.maxMs, s.dropped, s.lastError)
         sendQueue.async { [server] in server.send(type: .stats, payload: Data(json.utf8)) }
     }
 

@@ -94,6 +94,79 @@ class FakeSource:
         return ""
 
 
+class SeqSource:
+    """每个实例吐一帧 F<序号>，然后挂起到被 close。"""
+    created = []
+    returncode = None
+
+    def __init__(self, cmd):
+        self.n = len(SeqSource.created)
+        SeqSource.created.append(self)
+        self.ev = threading.Event()
+
+    def frames(self):
+        yield b"F%d" % self.n
+        self.ev.wait()
+
+    def close(self):
+        self.ev.set()
+
+    def stderr_tail(self):
+        return ""
+
+
+class KeyframeRequestTest(unittest.TestCase):
+    def setUp(self):
+        SeqSource.created = []
+        self.pc, self.ipad = socket.socketpair()
+        self.logs = []
+        self.t = threading.Thread(target=session.run_once, args=(self.pc, ["x"], None, self.logs.append),
+                                  kwargs=dict(hook=fake_hook, source_factory=SeqSource))
+        self.t.start()
+
+    def tearDown(self):
+        self.ipad.close()
+        self.t.join(5)
+
+    def frames_until(self, payload, timeout=5):
+        end, got = time.time() + timeout, []
+        while time.time() < end:
+            got += [p for t, p in read_msgs(self.ipad, 1, 0.5) if t == protocol.VIDEO]
+            if payload in got:
+                break
+        return got
+
+    def test_keyframe_constant(self):
+        self.assertEqual(protocol.KEYFRAME, 9)
+
+    def test_keyframe_request_restarts_source(self):
+        self.assertEqual(self.frames_until(b"F0"), [b"F0"])
+        self.ipad.sendall(protocol.encode(protocol.STATS, json.dumps({"last_error": -12909}).encode()))
+        self.ipad.sendall(protocol.encode(protocol.KEYFRAME))
+        self.assertIn(b"F1", self.frames_until(b"F1"))
+        self.assertEqual(len(SeqSource.created), 2)
+        self.assertTrue(self.t.is_alive())
+        time.sleep(0.2)
+        text = "\n".join(self.logs)
+        self.assertIn("iPad 请求完整帧，重启编码器", text)
+        self.assertIn("-12909", text)
+        self.assertNotIn("画面源自行结束", text)
+
+    def test_burst_requests_rate_limited(self):
+        self.frames_until(b"F0")
+        for _ in range(3):
+            self.ipad.sendall(protocol.encode(protocol.KEYFRAME))
+            time.sleep(0.1)
+        self.assertIn(b"F1", self.frames_until(b"F1"))
+        time.sleep(0.3)
+        self.assertEqual(len(SeqSource.created), 2)  # 窗口内只立即重启一次
+        self.assertIn(b"F2", self.frames_until(b"F2", 4))  # 窗口到期后补一次
+        time.sleep(2.5)
+        self.assertEqual(len(SeqSource.created), 3)
+        self.assertTrue(self.t.is_alive())
+        self.assertNotIn("画面源自行结束", "\n".join(self.logs))
+
+
 class CursorTest(unittest.TestCase):
     def test_on_move_never_blocks_on_send_lock(self):
         a, b = socket.socketpair()

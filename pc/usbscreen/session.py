@@ -9,8 +9,16 @@ from .video import VideoSource
 
 
 class Session:
-    def __init__(self, sock, log):
+    RESTART_MIN_INTERVAL = 2.0  # 两次重启编码器的最小间隔（秒）
+
+    def __init__(self, sock, log, video_cmd=None, source_factory=VideoSource):
         self.sock, self.log = sock, log
+        self.video_cmd, self.source_factory = video_cmd, source_factory
+        self.last_error = None  # iPad 最近一次上报的解码错误 OSStatus
+        self._rlock = threading.Lock()
+        self._last_restart = float("-inf")
+        self._timer = None
+        self.restart_at = None  # 最近一次重启的时刻，视频循环见到新源首帧后清空
         self.lock = threading.Lock()  # 视频循环与光标发送线程共用一个 socket
         self.stop = threading.Event()
         self.src = None
@@ -38,9 +46,46 @@ class Session:
         except OSError:
             self.stop.set()
 
+    def request_keyframe(self):
+        """iPad 要完整帧：重启编码器（新进程首帧即 IDR）。2 秒内至多一次，窗口内的请求合并成到期后补一次。"""
+        with self._rlock:
+            if self.stop.is_set():
+                return
+            wait = self._last_restart + self.RESTART_MIN_INTERVAL - time.monotonic()
+            if wait > 0:
+                if self._timer is None:
+                    self._timer = threading.Timer(wait, self._deferred_restart)
+                    self._timer.daemon = True
+                    self._timer.start()
+                return
+            self._restart_locked()
+
+    def _deferred_restart(self):
+        with self._rlock:
+            self._timer = None
+            if not self.stop.is_set():
+                self._restart_locked()
+
+    def _restart_locked(self):
+        self._last_restart = time.monotonic()
+        err = f"，iPad last_error={self.last_error}" if self.last_error is not None else ""
+        self.log(f"iPad 请求完整帧，重启编码器{err}")
+        old = self.src
+        try:
+            self.restart_at = time.monotonic()
+            self.src = self.source_factory(self.video_cmd)  # 先换上新源，视频循环见到后切过去
+        except Exception as e:
+            self.log(f"重启编码器失败：{e!r}")
+            self.end()
+            return
+        if old is not None:
+            old.close()  # 旧源的 frames() 随之结束
+
     def end(self):
         """让视频循环尽快醒来：置位 stop 并杀掉 ffmpeg（幂等）。"""
         self.stop.set()
+        if self._timer is not None:
+            self._timer.cancel()
         if self.src is not None:
             self.src.close()
 
@@ -55,9 +100,14 @@ class Session:
                 for mtype, payload in r.feed(data):
                     if mtype == protocol.PING:
                         self.send(protocol.PING, payload)
+                    elif mtype == protocol.KEYFRAME:
+                        self.request_keyframe()
                     elif mtype == protocol.STATS:
                         try:
-                            self.log(f"iPad {json.loads(payload)}")
+                            st = json.loads(payload)
+                            self.log(f"iPad {st}")
+                            if isinstance(st, dict) and st.get("last_error"):
+                                self.last_error = st["last_error"]
                         except ValueError:
                             self.log(f"STATS 不是合法 JSON，已忽略：{payload[:80]!r}")
         except OSError as e:
@@ -70,7 +120,7 @@ def run_once(sock, video_cmd, rect, log, *, hook=None, source_factory=VideoSourc
     if hook is None:
         from . import cursor  # 延迟导入：cursor 在导入时要用 ctypes.windll，非 Windows 上会失败
         hook = cursor.run_hook
-    s = Session(sock, log)
+    s = Session(sock, log, video_cmd, source_factory)
     src = s.src = source_factory(video_cmd)
     def run_hook():
         try:
@@ -84,10 +134,19 @@ def run_once(sock, video_cmd, rect, log, *, hook=None, source_factory=VideoSourc
     for t in threads:
         t.start()
     try:
-        for frame in src.frames():
-            if s.stop.is_set():
+        while True:
+            first = True
+            for frame in src.frames():
+                if s.stop.is_set() or s.src is not src:
+                    break
+                if first and s.restart_at is not None:
+                    log(f"重启后首帧耗时 {(time.monotonic() - s.restart_at) * 1000:.0f} ms")
+                    s.restart_at = None
+                first = False
+                s.send(protocol.VIDEO, frame)
+            if s.stop.is_set() or s.src is src:
                 break
-            s.send(protocol.VIDEO, frame)
+            src = s.src  # 有意重启：换到新源继续，不算画面源自行结束
         if not s.stop.is_set():
             # 画面源自己结束了（ffmpeg 退出），对端还好好的：属异常
             for _ in range(20):  # 管道 EOF 后进程码/stderr 可能稍晚才就绪
@@ -99,7 +158,7 @@ def run_once(sock, video_cmd, rect, log, *, hook=None, source_factory=VideoSourc
     except OSError as e:
         log(f"发送中断：{e}")
     finally:
-        s.stop.set()
+        s.end()
         src.close()
         try:
             sock.shutdown(socket.SHUT_RDWR)  # 唤醒阻塞在 recv 的 reader
