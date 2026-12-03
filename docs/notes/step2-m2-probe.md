@@ -33,3 +33,47 @@
 
 - 配置文件 `C:\VirtualDisplayDriver\vdd_settings.xml`（2026-12-02 装驱动时写的；只读查看，未改）：1 个虚拟屏；分辨率表里已有 `2048×1536@60`、`1600×1200@60`、`1024×768@60` 等；全局刷新率 60/90/120/144/165/244。
 - 所以切到原生 2048×1536 不用改驱动，只在 Windows「显示设置」里把虚拟屏分辨率改成 2048×1536、缩放按问题 3 选（这是使用者步骤）。1280×960 不在表里，解码余量实验用测试源或回放文件，不必切虚拟屏。
+
+## 不截屏的路径探测（任务 7，2026-12-03 晚）
+
+测法：`python -m usbscreen offline --paths`（测试图循环 2 秒，三条路径各用 h264_amf 编码，取第 59 帧判色条；不截屏）。
+
+2048×1536@30（`--out ..\.superpowers\m2\paths`）：
+
+```
+路径 | 能否用 | 色彩矩阵与范围（色条最大偏差，次优偏差） | 线对对比度 横/竖/棋盘 | 每帧 CPU ms
+cpu | 能用 | bt601 有限范围（0，次优 20） | 1.0/1.0/1.0 | 86.62
+cpu709 | 能用 | bt709 有限范围（0，次优 20） | 1.0/1.0/1.0 | 94.27
+bgra | 能用 | bt709 有限范围（1，次优 20） | 1.0/1.0/1.0 | 50.11 | 色条判别不可信，以 iPad 回传为准
+```
+
+1600×1200@60（`--out ..\.superpowers\m2\paths60`）：
+
+```
+路径 | 能否用 | 色彩矩阵与范围（色条最大偏差，次优偏差） | 线对对比度 横/竖/棋盘 | 每帧 CPU ms
+cpu | 能用 | bt601 有限范围（0，次优 20） | 1.0/1.0/1.0 | 53.75
+cpu709 | 能用 | bt709 有限范围（0，次优 20） | 1.0/1.0/1.0 | 51.67
+bgra | 能用 | bt709 有限范围（1，次优 20） | 1.0/1.0/1.0 | 28.12 | 色条判别不可信，以 iPad 回传为准
+```
+
+ffprobe（`stream=profile,level,pix_fmt,color_range,color_space,color_transfer,color_primaries`）：
+
+```
+path-cpu709（2048×1536）: Main, level=50, yuv420p, tv, bt709, bt709, bt709
+path-bgra  （2048×1536）: Main, level=50, yuvj420p, pc, bt709, unknown, unknown
+path-cpu   （2048×1536）: Main, level=50, yuv420p, tv, unknown, unknown, unknown
+path-bgra  （1600×1200）: Main, level=42, pc, bt709
+path-cpu   （1600×1200）: Main, level=42, tv, unknown
+```
+
+`bgra` 再跑一次，编码参数加 `-color_range tv -colorspace bt709 -color_primaries bt709 -color_trc bt709`：结果不变（仍 `pc, bt709, unknown, unknown`），AMF 不理这四项。
+
+**`bgra` 的真实数据（不做范围换算直接读）**：第 30 帧按 `yuvj420p` 原样导出，色条中心的 Y 依次为 `235 219 188 173 78 63 32 16`、灰阶 `43 71 98 126 153 181 208`，与 BT.709 有限范围的理论值逐个相同（理论表见任务 2 审查）。对照 `cpu709`（标 tv）同样导出时 ffmpeg 做了 tv→pc 换算，得 `255 236 200 183 72 55 19 0`。所以：**AMF 把 BGRA 转成了 BT.709 有限范围，却在 VUI 里标成全范围（pc），标错了。**
+
+**重标验证**：`ffmpeg -i path-bgra.h264 -c copy -bsf:v h264_metadata=video_full_range_flag=0:colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1` 后，ffprobe 读到 `yuv420p, tv, bt709, bt709, bt709`；解码出的色条 Y 仍是 `235 … 16`。即 `video.COLOR_TAG` 能把 AMF 的错标覆盖掉。
+
+结论：
+- 带标记的 AMF 码流能不能出 = **能**（颜色关卡第一项通过）。
+- `bgra` 的矩阵与范围 = **BT.709 有限范围**（AMF 自标为全范围，必须用 `COLOR_TAG` 覆盖）。
+- 截屏路径 = **`bgra` + `COLOR_TAG`**（每帧 CPU 约为 `cpu709` 的一半）；任务 14 把 `CAPTURES["bgra"]` 设为 `color=(1, 0)`、`tag=COLOR_TAG`。iPad 实际按什么显示，以任务 13a 的回传与截图为准。
+- 另记：2048×1536@30 的码流是 Main 档 5.0 级，超过 A7 公开规格的 4.2 级；iPad 能否解由任务 12 回放回答。
