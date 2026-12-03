@@ -213,8 +213,10 @@ class Shaker:
 
     def shake(self, seconds, sleep=time.sleep):
         """让画面晃 seconds 秒；返回停下并重画完成的时刻。在测量线程里调用。"""
-        self._still.clear()
+        # 先置「要晃」再清「已停」：反过来的话，两句之间窗口线程会看到「不晃且未停」，提前走停下分支并置位 _still，
+        # 结果 shake 在晃完后立刻拿到旧的 t_still
         self._want.set()
+        self._still.clear()
         sleep(seconds)
         self._want.clear()
         self._still.wait(2)

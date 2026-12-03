@@ -372,6 +372,7 @@ def main(argv=None):
             t.join(5)
             print(f"模式 {mode.name}，缩放 {scale}%", flush=True)
             print(pr.report(), flush=True)
+            return 0 if pr.ok else 1  # 中断或没收到回传算失败
         else:
             from . import clock, measure, probe as probe_mod
             global _sink

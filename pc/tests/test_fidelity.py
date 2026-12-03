@@ -10,11 +10,18 @@ class FakeIpad:
     """假的 iPad：手里有一帧「解码结果」（由测试图按某种矩阵和范围转成），收到回传请求就把那一块发回去。"""
 
     def __init__(self, probe, matrix="bt709", full=False, y_offset=0, fmt=p.READBACK_NV12_VIDEO, answer=True):
-        _, _, self.bgra = quality.ppm_to_bgra(measure_ui.chart_ppm(W, H))
+        _, _, bgra = quality.ppm_to_bgra(measure_ui.chart_ppm(W, H))
+        bgra = bytearray(bgra)
+        r = measure_ui.chart_regions(W, H)["text"]     # 正文区真机上是 tk 画的字；这里画非均匀图案，抓错位置就对不上
+        for yy in range(r[1], r[3]):
+            for xx in range(r[0], r[2]):
+                v = (xx * 7 + yy * 13) % 200 + 20
+                bgra[(yy * W + xx) * 4:(yy * W + xx) * 4 + 3] = bytes((v, (v + 40) % 256, (v + 90) % 256))
+        self.bgra = bytes(bgra)
         self.probe, self.fmt, self.answer = probe, fmt, answer
         self.y = bytes(min(255, v + y_offset) for v in quality.luma_plane(self.bgra, matrix, full))
         self.bar_ycc = [quality.ycbcr(*rgb, matrix, full) for rgb in measure_ui.BARS]
-        self.requests, self.seq = [], 100
+        self.requests, self.seq, self.send_times, self.clock = [], 100, [], None
 
     def grab(self, rect):  # 电脑这边抓原图（这里虚拟屏的左上角就是 (0, 0)）
         left, top, right, bottom = rect
@@ -23,6 +30,7 @@ class FakeIpad:
     def send(self, message):
         mode, rect = p.unpack_measure(message[5:])
         self.requests.append((mode, rect))
+        self.send_times.append(self.clock.now() if self.clock else None)
         if not self.answer:
             return
         x, y, w, h = rect
@@ -53,6 +61,7 @@ def make(**kw):
     clock = Clock()
     probe = fidelity.FidelityProbe((W, H), None, sleep=clock.sleep, now=clock.now)
     ipad = FakeIpad(probe, **kw)
+    ipad.clock = clock
     probe.grab = ipad.grab
     probe.attach(ipad.send)
     probe.on_frame(0, 0, 1000)
@@ -98,7 +107,7 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual(r["bars"][0], (0, "bt709", False))
         text = probe.report()
         self.assertIn("原图自检（抓到的图案区与测试图源图一致）：是", text)
-        self.assertIn("停下后 0.5 s：正文亮度 PSNR 100.0 dB（世代 1 seq", text)
+        self.assertIn("停下后 0.5 s（实际 0.50 s）：正文亮度 PSNR 100.0 dB（世代 1 seq", text)
         self.assertIn("1 像素线对对比度：横线 1.0，竖线 1.0，棋盘格 1.0", text)
         self.assertIn("色条：最接近 bt709 有限范围，最大偏差 0", text)
         self.assertTrue(text.startswith(f"清晰度带内测量：{W}x{H}，iPad 回传格式 NV12 有限范围"))
@@ -109,6 +118,83 @@ class ProbeTest(unittest.TestCase):
         self.assertTrue(all(mode == p.MEASURE_READBACK for mode, _ in ipad.requests))
         self.assertEqual(len(ipad.requests), len(fidelity.OFFSETS) + 4)
         self.assertAlmostEqual(clock.t, 2.0 + 1.0 + fidelity.OFFSETS[-1])   # 等稳定 2 秒、晃 1 秒、最后一次在停下后 2 秒
+
+    def test_slow_computation_does_not_delay_the_timed_requests(self):
+        probe, ipad, clock, shake = make()
+        real = probe._text_psnr
+
+        def slow(planes, block):
+            clock.sleep(0.25)      # 每次算 PSNR 耗 0.25 秒：算在请求循环里的话，后面的请求就全迟了
+            return real(planes, block)
+
+        probe._text_psnr = slow
+        probe.run((0, 0, W, H), shake)
+        t_still = 3.0
+        for off, t in zip(fidelity.OFFSETS, ipad.send_times):
+            self.assertAlmostEqual(t - t_still, off, delta=0.05)
+        self.assertEqual(len(probe.result["actual"]), len(fidelity.OFFSETS))
+        self.assertNotIn("超时", probe.report())
+
+    def test_late_request_is_marked_timeout(self):
+        probe, ipad, clock, shake = make()
+        real = ipad.send
+        ipad.send = lambda m: (clock.sleep(0.25), real(m))[1]   # 回传本身慢：请求会迟，要标出来
+        probe.attach(ipad.send)
+        probe.run((0, 0, W, H), shake)
+        self.assertIn("，超时", probe.report())
+
+    def test_frame_leave_time_is_reported_when_known(self):
+        probe, ipad, clock, shake = make()
+        clock.t = 5.0
+        probe.on_frame(7, 123, 10)
+        self.assertEqual(probe._leave_ms(7, 4.9), 100)
+        self.assertIsNone(probe._leave_ms(8, 4.9))
+
+    def test_unstable_source_is_reported_and_first_grab_is_used(self):
+        probe, ipad, clock, shake = make()
+        calls = []
+        real = ipad.grab
+
+        def grab(rect):
+            calls.append(rect)
+            data = real(rect)
+            return data if len(calls) <= 2 else bytes(len(data))   # 第 1 次自检、第 2 次晃之前正常，之后全黑
+        probe.grab = grab
+        probe.run((0, 0, W, H), shake)
+        self.assertIn("原图不稳定", probe.report())
+        self.assertEqual(probe.result["text_psnr"][("bt709", False)], 100.0)
+
+    def test_report_cross_checks_color_sources(self):
+        probe, ipad, clock, shake = make()
+        probe.color = (1, 0)
+        probe.run((0, 0, W, H), shake)
+        text = probe.report()
+        self.assertIn("画面配置里的色彩 BT.709 有限", text)
+        self.assertIn("与四种假设最大值是同一假设", text)
+        self.assertIn("一致：正文最佳、色条、配置 都是 bt709 有限", text)
+        probe, ipad, clock, shake = make(matrix="bt601")
+        probe.color = (1, 0)     # 配置说 709，码流实际 601
+        probe.run((0, 0, W, H), shake)
+        self.assertIn("不一致：", probe.report())
+
+    def test_ambiguous_bars_are_reported(self):
+        probe, ipad, clock, shake = make()
+        probe.result["text_best"] = ("bt709", False)
+        probe._cross_check({c: 50.0 for c in quality.COMBOS}, ("bt709", False), 2)
+        self.assertIn("色条判不出", probe.report())
+
+    def test_failure_makes_ok_false(self):
+        probe, ipad, clock, shake = make()
+        probe.run((0, 0, W, H), shake)
+        self.assertTrue(probe.ok)
+        probe, ipad, clock, shake = make(answer=False)
+        real_fetch = probe.fetch
+        probe.fetch = lambda rect, timeout=0.01: real_fetch(rect, timeout)
+        probe.run((0, 0, W, H), shake)
+        self.assertFalse(probe.ok)
+        probe = fidelity.FidelityProbe((W, H), None)
+        probe.run((0, 0, W, H), None, wait_stream=0.01)
+        self.assertFalse(probe.ok)
 
     def test_bt601_stream_is_identified(self):
         probe, ipad, clock, shake = make(matrix="bt601")
@@ -158,6 +244,13 @@ class ProbeTest(unittest.TestCase):
 
 
 class ShakerTest(unittest.TestCase):
+    def test_shake_sets_want_before_clearing_still(self):
+        s = measure_ui.Shaker(now=lambda: 1.0)
+        seen = []
+        s._still.clear = lambda: seen.append(s._want.is_set())   # 清「已停」时「要晃」必须已经置上，窗口线程才不会误走停下分支
+        s.shake(0, sleep=lambda x: None)
+        self.assertEqual(seen, [True])
+
     def test_idle_shaker_does_nothing(self):
         s, moves = measure_ui.Shaker(), []
         s.step(moves.append, lambda: moves.append("redraw"))

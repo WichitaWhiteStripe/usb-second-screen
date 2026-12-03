@@ -138,7 +138,7 @@ class Session:
         except protocol.ProtocolError as e:  # 测量回传是附带的：坏了只记日志，不能断开控制连接
             self.log(f"iPad 的测量结果内容不合法，已忽略：{e}")
             return
-        if block is not None and hasattr(self.probe, "on_block"):
+        if block is not None and block[0] == self.epoch and hasattr(self.probe, "on_block"):  # 旧世代的回传丢掉
             self.probe.on_block(*block)
 
     def on_bye(self, payload):

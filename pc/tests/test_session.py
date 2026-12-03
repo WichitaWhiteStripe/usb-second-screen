@@ -799,6 +799,16 @@ class ReadbackTest(Base):
         self.assertTrue(self.t.is_alive())
         self.assertEqual(pr.blocks, [])
 
+    def test_block_from_another_epoch_is_dropped(self):
+        pr = BlockProbe()
+        self.start(probe=pr)
+        ctl, _ = self.ipad.wait("control", 1)
+        self.ack_all(1)
+        ctl.sendall(p.pack_readback(99, 5, p.READBACK_NV12_VIDEO, 0, 0, 4, 2, bytes(12)))
+        ctl.sendall(p.pack_readback(1, 6, p.READBACK_NV12_VIDEO, 0, 0, 4, 2, bytes(12)))
+        self.assertTrue(self.wait_for(lambda: pr.blocks))
+        self.assertEqual([b[1] for b in pr.blocks], [6])
+
     def test_block_without_a_block_probe_is_dropped(self):
         self.start(probe=LatencyProbe(5))
         ctl, _ = self.ipad.wait("control", 1)
