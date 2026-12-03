@@ -11,6 +11,14 @@ class HelloTimeout(ConnectionError):
     """等不到对方的握手：iPad 上是没有握手的旧版 App。"""
 
 
+class OldPeer(HelloTimeout):
+    """第一条消息就不是握手：旧版 App（连上就每秒发统计）。mtype 是那条消息的类型。"""
+
+    def __init__(self, mtype):
+        super().__init__(f"第一条消息不是握手，而是类型 {mtype}：对方是没有握手的旧版 App")
+        self.mtype = mtype
+
+
 class VersionMismatch(ConnectionError):
     def __init__(self, remote):
         super().__init__(f"协议版本不一致：电脑 {protocol.VERSION}，iPad {remote}")
@@ -21,7 +29,7 @@ def handshake(sock, role, session_id, build, timeout=1.0):
     """连上后先发本端握手，再等对方握手（最多 timeout 秒）。
 
     返回 (对方握手的字典, MessageReader, 握手之后已经收到的消息列表)；调用方接着用这个 reader 读后面的字节。
-    等不到抛 HelloTimeout；第一条消息不是握手抛 ProtocolError；版本不一致先发「再见」再抛 VersionMismatch。
+    等不到抛 HelloTimeout；第一条消息不是握手抛 OldPeer（HelloTimeout 的子类）；握手内容解不开抛 ProtocolError；版本不一致先发「再见」再抛 VersionMismatch。
     """
     sock.sendall(protocol.pack_hello({"protocol": protocol.VERSION, "role": role, "session": session_id,
                                       "build": build, "features": []}))
@@ -41,7 +49,7 @@ def handshake(sock, role, session_id, build, timeout=1.0):
         pending = reader.feed(data)
     mtype, payload = pending[0]
     if mtype != protocol.HELLO:
-        raise protocol.ProtocolError(f"第一条消息不是握手，而是类型 {mtype}")
+        raise OldPeer(mtype)
     hello = protocol.unpack_hello(payload)
     if hello.get("protocol") != protocol.VERSION:
         try:
@@ -68,6 +76,7 @@ class ControlChannel:
         self.clock = ClockSync()          # offset_us = iPad 时钟 − 电脑时钟
         self.stop = threading.Event()
         self.end_reason = None
+        self._end_lock = threading.Lock()
         self.paused = False               # iPad 说了「暂停」：不发光标、不判心跳超时
         self._lock = threading.Lock()     # 只保护这条连接的发送；消息都只有几十字节
         self._pos = None                  # (x, y, visible, 钩子回调时刻)；后到覆盖先到
@@ -82,14 +91,20 @@ class ControlChannel:
 
     def end(self, reason):
         """结束这条连接（幂等）；第一个原因记下来。"""
-        if not self.stop.is_set():
+        with self._end_lock:
+            if self.stop.is_set():
+                return
             self.end_reason = reason
             self.stop.set()
-            self._wake.set()
-            try:
-                self.sock.shutdown(socket.SHUT_RDWR)  # 唤醒阻塞在 recv 的读线程
-            except OSError:
-                pass
+        self._wake.set()
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)  # 唤醒阻塞在 recv 的读线程
+        except OSError:
+            pass
+        try:
+            self.sock.close()  # Windows 上只 shutdown 唤不醒 recv，要连 close 一起做
+        except OSError:
+            pass
 
     def on_move(self, x, y, visible):
         """在鼠标钩子线程里调用，绝不阻塞、绝不发送：只存最新位置。"""
@@ -110,8 +125,11 @@ class ControlChannel:
             self.sock.sendall(protocol.pack(protocol.PING, seq, now_us()))
 
     def skip_rtt_before_next_ping(self):
-        """暂停期间发的心跳要等 iPad 回来才被应答，往返时间没有意义：从下一条起才计入统计。"""
-        self._rtt_from = self._ping_seq + 1
+        """恢复后：丢弃之前的对时样本。暂停期间发的心跳要等 iPad 回来才被应答，往返和偏移都没有意义：
+        从下一条起才计入统计和对时，之前序号的迟到应答不再喂给对时。"""
+        with self._lock:
+            self._rtt_from = self._ping_seq + 1
+        self.clock.reset()
 
     def run_sender(self):
         next_ping = time.monotonic()
@@ -128,6 +146,8 @@ class ControlChannel:
                     self.on_second()
         except OSError as e:
             self.end(f"控制连接发送失败：{e!r}")
+        except Exception as e:  # on_second 等回调里的意外错误也要让会话结束并留下原因
+            self.end(f"控制发送线程出错：{e!r}")
 
     def run_reader(self):
         try:
@@ -161,9 +181,10 @@ class ControlChannel:
                 self.send(protocol.pack(protocol.PONG, seq, t, now_us()))
             elif mtype == protocol.PONG:  # 应答不引出任何东西
                 seq, t, t_rx = protocol.unpack(protocol.PONG, payload)
-                rtt = self.clock.on_pong(t, t_rx, now_us())
-                if rtt is not None and seq >= self._rtt_from:
-                    self.stats.add("rtt_ms", round(rtt / 1000, 2))
+                if seq >= self._rtt_from:
+                    rtt = self.clock.on_pong(t, t_rx, now_us())
+                    if rtt is not None:
+                        self.stats.add("rtt_ms", round(rtt / 1000, 2))
                 cb = self._watch.pop(seq, None)
                 if cb is not None:
                     cb()

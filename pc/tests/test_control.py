@@ -50,6 +50,13 @@ class HandshakeTest(unittest.TestCase):
 
     def test_first_message_not_hello(self):
         self.ipad.sendall(p.encode(p.STATS, b"{}"))
+        with self.assertRaises(control.OldPeer) as cm:
+            control.handshake(self.pc, p.ROLE_CONTROL, "s", "dev")
+        self.assertIsInstance(cm.exception, control.HelloTimeout)
+        self.assertEqual(cm.exception.mtype, p.STATS)
+
+    def test_hello_with_bad_content_is_protocol_error(self):
+        self.ipad.sendall(p.encode(p.HELLO, b"not json"))
         with self.assertRaises(p.ProtocolError):
             control.handshake(self.pc, p.ROLE_CONTROL, "s", "dev")
 
@@ -85,6 +92,7 @@ class ChannelTest(unittest.TestCase):
         for t in self.threads:
             if t.ident is not None:
                 t.join(3)
+                self.assertFalse(t.is_alive())
         self.pc.close()
         self.ipad.close()
 
@@ -93,7 +101,7 @@ class ChannelTest(unittest.TestCase):
         first = read_msgs(self.ipad, 1)                       # 电脑自己的第一条心跳请求
         self.assertEqual(first[0][0], p.PING)
         self.ipad.sendall(p.pack(p.PING, 9, 1234))
-        (mtype, payload), = read_msgs(self.ipad, 1, skip=(p.PING,))
+        mtype, payload = read_msgs(self.ipad, 1, skip=(p.PING,))[0]
         seq, t, t_rx = p.unpack(p.PONG, payload)
         self.assertEqual((mtype, seq, t), (p.PONG, 9, 1234))
         self.assertGreater(t_rx, 0)
@@ -103,7 +111,7 @@ class ChannelTest(unittest.TestCase):
     def test_pings_every_second_and_pong_feeds_clock_and_rtt(self):
         self.ch.PING_INTERVAL = 0.1
         self.start()
-        (_, payload), = read_msgs(self.ipad, 1)
+        payload = read_msgs(self.ipad, 1)[0][1]
         seq, t = p.unpack(p.PING, payload)
         self.assertEqual(seq, 1)
         self.ipad.sendall(p.pack(p.PONG, seq, t, t + 7_000_000))
@@ -120,7 +128,7 @@ class ChannelTest(unittest.TestCase):
         self.ipad.sendall(p.pack(p.PONG, 1, 0, 0))            # 暂停前发的那条：不计入往返
         fired = threading.Event()
         self.ch.ping(on_pong=fired.set)
-        (_, payload), = read_msgs(self.ipad, 1)
+        payload = read_msgs(self.ipad, 1)[0][1]
         seq, t = p.unpack(p.PING, payload)
         self.ipad.sendall(p.pack(p.PONG, seq, t, t))
         self.assertTrue(fired.wait(2))
@@ -136,16 +144,73 @@ class ChannelTest(unittest.TestCase):
         self.ch.on_move(0.3, 0.4, False)
         self.ch.paused = False
         self.ch.resend_cursor()
-        (mtype, payload), = read_msgs(self.ipad, 1)
+        mtype, payload = read_msgs(self.ipad, 1)[-1]
         x, y, visible, t = p.unpack(p.CURSOR, payload)
         self.assertEqual((mtype, round(x, 3), round(y, 3), visible), (p.CURSOR, 0.3, 0.4, 0))
         self.assertGreater(t, 0)
 
     def test_on_move_never_blocks_even_when_send_lock_is_held(self):
         with self.ch._lock:
-            t0 = time.perf_counter()
-            self.ch.on_move(0.5, 0.5, True)
-            self.assertLess(time.perf_counter() - t0, 0.05)
+            th = threading.Thread(target=self.ch.on_move, args=(0.5, 0.5, True))
+            th.start()
+            th.join(0.5)
+            self.assertFalse(th.is_alive())
+
+    def test_cursor_timestamp_between_before_and_after_call(self):
+        self.ch.PING_INTERVAL = 60
+        self.start()
+        read_msgs(self.ipad, 1)
+        before = control.now_us()
+        self.ch.on_move(0.5, 0.5, True)
+        after = control.now_us()
+        mtype, payload = read_msgs(self.ipad, 1, skip=(p.PING,))[0]
+        self.assertEqual(mtype, p.CURSOR)
+        t = p.unpack(p.CURSOR, payload)[3]
+        self.assertTrue(before <= t <= after, (before, t, after))
+
+    def test_cursor_after_unpause_needs_resend(self):
+        self.ch.PING_INTERVAL = 60
+        self.start()
+        read_msgs(self.ipad, 1)
+        self.ch.paused = True
+        self.ch.on_move(0.5, 0.5, True)
+        time.sleep(0.3)
+        self.ch.paused = False
+        self.assertEqual(read_msgs(self.ipad, 1, timeout=0.3), [])
+        self.ch.resend_cursor()
+        self.assertEqual(read_msgs(self.ipad, 1)[0][0], p.CURSOR)
+
+    def test_end_wakes_both_threads_promptly(self):
+        self.start()
+        time.sleep(0.1)
+        self.ch.end("x")
+        for t in self.threads:
+            t.join(0.5)
+            self.assertFalse(t.is_alive())
+
+    def test_on_second_exception_ends_with_reason(self):
+        def boom():
+            raise ValueError("bad")
+        self.ch.on_second = boom
+        self.start()
+        self.assertTrue(self.ch.stop.wait(2))
+        self.assertIn("ValueError", self.ch.end_reason)
+
+    def test_stale_pong_after_skip_does_not_feed_clock_or_rtt(self):
+        self.ch.PING_INTERVAL = 60
+        self.start()
+        payload = read_msgs(self.ipad, 1)[0][1]
+        seq, t = p.unpack(p.PING, payload)
+        self.ipad.sendall(p.pack(p.PONG, seq, t, t))
+        time.sleep(0.2)
+        self.assertIsNotNone(self.ch.clock.offset_us)
+        self.stats.take()
+        self.ch.skip_rtt_before_next_ping()
+        self.assertIsNone(self.ch.clock.offset_us)
+        self.ipad.sendall(p.pack(p.PONG, seq, t, t + 9_000_000))   # 暂停前发的请求的迟到应答
+        time.sleep(0.3)
+        self.assertIsNone(self.ch.clock.offset_us)
+        self.assertEqual(self.stats.take().get("rtt_ms", []), [])
 
     def test_handlers_get_messages_unknown_types_skipped_bad_payload_logged(self):
         self.start()
