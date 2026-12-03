@@ -165,5 +165,32 @@ class ReconnectTest(unittest.TestCase):
         self.assertEqual([t.ok(x) for x in (0, 1, 59.9, 60, 61, 120)], [True, False, False, True, False, True])
 
 
+class FpsPolicyTopTest(unittest.TestCase):
+    def test_native_mode_starts_at_30_and_never_changes(self):
+        f = FpsPolicy(top=30)
+        self.assertEqual((f.top, f.fps), (30, 30))
+        self.assertFalse(f.on_stats(5, 3, 0.0))            # 发热「危急」也不再降
+        for t in (1.0, 2.0, 3.0):
+            f.on_stats(5, 0, t)
+        self.assertFalse(f.on_realign(4.0))
+        self.assertFalse(f.on_realign(5.0))
+        self.assertFalse(f.on_second(False, 1000.0))
+        self.assertEqual(f.fps, 30)
+
+    def test_non_adaptive_keeps_fps_even_above_30(self):
+        f = FpsPolicy(top=40, adaptive=False)
+        self.assertFalse(f.on_stats(5, 2, 0.0))
+        self.assertEqual(f.fps, 40)
+
+    def test_top_60_goes_down_and_comes_back_to_top(self):
+        f = FpsPolicy(top=60)
+        self.assertTrue(f.on_stats(0, 2, 0.0))
+        self.assertEqual(f.fps, 30)
+        f.on_stats(0, 0, 1.0)
+        self.assertFalse(f.on_second(False, 200.0))
+        self.assertTrue(f.on_second(False, 301.0))
+        self.assertEqual(f.fps, 60)
+
+
 if __name__ == "__main__":
     unittest.main()

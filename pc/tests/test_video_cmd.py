@@ -23,5 +23,70 @@ class FfmpegCmdTest(unittest.TestCase):
         self.assertIsNone(video.parse_resolution("Generic error in an external library"))
 
 
+class ModeAndCaptureTest(unittest.TestCase):
+    def test_modes(self):
+        self.assertEqual(tuple(video.MODES["smooth"]), ("smooth", 1600, 1200, 60, 150))
+        self.assertEqual(tuple(video.MODES["native"]), ("native", 2048, 1536, 30, 200))
+
+    def test_defaults_are_the_m1_command(self):
+        self.assertEqual((video.CAPTURE, video.ENC_ARGS, video.path_color()), ("cpu", None, (0, 0)))
+        self.assertEqual(video.ffmpeg_cmd("f", 1),
+                         ["f", "-hide_banner", "-loglevel", "error", "-fflags", "nobuffer", "-f", "lavfi", "-i",
+                          "ddagrab=output_idx=1:framerate=60:draw_mouse=0,hwdownload,format=bgra,format=nv12",
+                          "-c:v", "h264_amf", "-usage", "ultralowlatency", "-rc", "cbr", "-b:v", "15M",
+                          "-maxrate", "20M", "-bf", "0", "-g", str(video.GOP), "-bsf:v", "dump_extra",
+                          "-flush_packets", "1", "-f", "h264", "pipe:1"])
+
+    def test_paths_are_the_three_that_work_and_never_draw_the_mouse(self):
+        self.assertEqual(sorted(video.CAPTURES), ["bgra", "cpu", "cpu709"])
+        for name in video.CAPTURES:
+            with self.subTest(name):
+                args = video.capture_args(name, 2, 30)
+                self.assertEqual(args[:5], ["-fflags", "nobuffer", "-f", "lavfi", "-i"])
+                self.assertTrue(args[5].startswith("ddagrab=output_idx=2:framerate=30:draw_mouse=0,hwdownload,format=bgra"))
+                self.assertNotIn("device_idx", args[5])
+
+    def test_colour_config_and_stream_tag_come_from_the_path_together(self):
+        # 标了 BT.709 的路径，画面配置里也必须说 BT.709；没标的路径两头都是「未指定」
+        for name, c in video.CAPTURES.items():
+            with self.subTest(name):
+                self.assertEqual(c.tag is not None, c.color == (1, 0))
+                bsf = video.ffmpeg_cmd("f", 0, capture=name)
+                bsf = bsf[bsf.index("-bsf:v") + 1]
+                self.assertEqual(bsf, (c.tag + "," if c.tag else "") + "dump_extra")
+                self.assertEqual(video.path_color(name), c.color)
+        self.assertEqual(video.CAPTURES["cpu"].tag, None)          # 实际是 BT.601，不标
+        self.assertEqual(video.CAPTURES["cpu709"].color, (1, 0))
+        self.assertEqual(video.ffmpeg_cmd("f", 0, capture="cpu709")[-6],
+                         "h264_metadata=video_full_range_flag=0:colour_primaries=1:"
+                         "transfer_characteristics=1:matrix_coefficients=1,dump_extra")
+        self.assertEqual(video.COLOR_TAG_MATRIX, "h264_metadata=video_full_range_flag=0:matrix_coefficients=1")
+
+    def test_bgra_path_hands_bgra_to_the_encoder(self):
+        cmd = video.ffmpeg_cmd("f", 0, fps=30, capture="bgra")
+        self.assertEqual(cmd[cmd.index("-i") + 1], "ddagrab=output_idx=0:framerate=30:draw_mouse=0,hwdownload,format=bgra")
+        self.assertEqual(cmd[cmd.index("-i") + 2], "-c:v")
+
+    def test_enc_args_replace_rate_control_block_only(self):
+        cmd = video.ffmpeg_cmd("f", 0, enc_args=["-rc", "qvbr", "-qvbr_quality_level", "22"])
+        i = cmd.index("h264_amf")
+        self.assertEqual(cmd[i + 1:i + 7], ["-rc", "qvbr", "-qvbr_quality_level", "22", "-bf", "0"])
+        self.assertNotIn("-usage", cmd)
+        self.assertEqual(cmd[-3:], ["-f", "h264", "pipe:1"])
+
+    def test_file_filter_mirrors_each_path_without_grabbing(self):
+        self.assertEqual(video.file_filter("cpu"), "format=bgra,format=nv12")
+        self.assertEqual(video.file_filter("cpu709"), "format=bgra,scale=out_color_matrix=bt709:out_range=limited,format=nv12")
+        self.assertEqual(video.file_filter("bgra"), "format=bgra")
+
+    def test_encode_args_end_with_the_container_and_no_output(self):
+        self.assertEqual(video.encode_args()[-2:], ["-f", "h264"])
+        self.assertEqual(video.encode_args(bitrate_m=10)[6:10], ["-b:v", "10M", "-maxrate", "15M"])
+
+    def test_unknown_capture_is_an_error(self):
+        with self.assertRaises(KeyError):
+            video.ffmpeg_cmd("f", 0, capture="nope")
+
+
 if __name__ == "__main__":
     unittest.main()

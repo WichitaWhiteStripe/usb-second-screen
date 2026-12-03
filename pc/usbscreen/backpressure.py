@@ -54,19 +54,22 @@ class Backpressure:
 
 
 class FpsPolicy:
-    """iPad 持续跟不上时把帧率降到 30，平稳 5 分钟后升回 60。时刻单位是秒。不设中间档。
+    """iPad 持续跟不上时把帧率降到 30，平稳 5 分钟后升回最高档。时刻单位是秒。不设中间档。
 
+    top 是这种模式的最高帧率（smooth 60、native 30）。top 不高于 30 或 adaptive=False 时永远不变。
     非线程安全；跨线程调用时由调用方持锁。
     """
 
+    LOW = 30
     WINDOW_S = 60.0       # 这么长时间内……
     REALIGNS = 2          # ……重新对齐达到这么多次，且 iPad「在解码中的帧数」持续 ≥ INFLIGHT，就降
     INFLIGHT = 3
-    CALM_S = 300.0        # 连续这么久没有积压，升回 60
+    CALM_S = 300.0        # 连续这么久没有积压，升回最高档
     THERMAL_SERIOUS = 2   # iPad 发热状态达到「严重」（ProcessInfo.thermalState 的 serious）也降
 
-    def __init__(self):
-        self.fps = 60
+    def __init__(self, top=60, adaptive=True):
+        self.top = self.fps = top
+        self._adaptive = adaptive and top > self.LOW
         self._realigns = collections.deque()
         self._inflight = collections.deque(maxlen=3)  # 最近 3 条统计里的 inflight_max
         self._thermal = 0
@@ -76,7 +79,7 @@ class FpsPolicy:
         """每收到一条 iPad 统计调用一次。帧率变了返回 True。"""
         self._inflight.append(inflight_max)
         self._thermal = thermal
-        if thermal >= self.THERMAL_SERIOUS and self.fps == 60:
+        if thermal >= self.THERMAL_SERIOUS and self.fps == self.top:
             return self._down(now)
         return False
 
@@ -87,24 +90,26 @@ class FpsPolicy:
             self._realigns.popleft()
         self._calm_since = now
         busy = len(self._inflight) == self._inflight.maxlen and min(self._inflight) >= self.INFLIGHT
-        if self.fps == 60 and len(self._realigns) >= self.REALIGNS and busy:
+        if self.fps == self.top and len(self._realigns) >= self.REALIGNS and busy:
             return self._down(now)
         return False
 
     def on_second(self, backlog, now):
         """每秒调用一次；backlog 表示这一秒里未确认帧数超过了上限。帧率变了返回 True。"""
-        if self.fps == 60:
+        if self.fps == self.top:
             return False
         if backlog or self._thermal >= self.THERMAL_SERIOUS:
             self._calm_since = now
         elif now - self._calm_since >= self.CALM_S:
-            self.fps = 60
+            self.fps = self.top
             self._realigns.clear()
             return True
         return False
 
     def _down(self, now):
-        self.fps = 30
+        if not self._adaptive:
+            return False
+        self.fps = self.LOW
         self._calm_since = now
         return True
 

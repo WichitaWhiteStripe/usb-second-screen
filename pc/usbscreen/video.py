@@ -16,15 +16,65 @@ _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 GOP = 1000000  # 不发周期关键帧：完整帧只在编码器（重）启动时出现。取值依据见 docs/notes/step2-m1-probe.md
 
 
-def ffmpeg_cmd(ffmpeg, output_idx, fps=60, bitrate_m=15):
-    # ddagrab 之后必须 hwdownload 转 NV12，直接给 h264_amf 会 SubmitInput error 18
-    src = (f"ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse=0,"
-           "hwdownload,format=bgra,format=nv12")
-    return [ffmpeg, "-hide_banner", "-loglevel", "error", "-fflags", "nobuffer",
-            "-f", "lavfi", "-i", src,
-            "-c:v", "h264_amf", "-usage", "ultralowlatency", "-rc", "cbr",
-            "-b:v", f"{bitrate_m}M", "-maxrate", f"{bitrate_m + 5}M", "-bf", "0", "-g", str(GOP),
-            "-bsf:v", "dump_extra", "-flush_packets", "1", "-f", "h264", "pipe:1"]
+Mode = collections.namedtuple("Mode", "name width height fps scale")
+# 两种模式（规格 7.2）：smooth 是 1600×1200 的 60 帧，native 是 iPad 原生 2048×1536 的 30 帧。scale 是建议的 Windows 缩放
+MODES = {"smooth": Mode("smooth", 1600, 1200, 60, 150), "native": Mode("native", 2048, 1536, 30, 200)}
+
+# 写进码流的色彩标记（BT.709、有限范围）。COLOR_TAG_MATRIX 只标范围和矩阵，不标原色和传递函数（灰阶对不上时的退路）
+COLOR_TAG = ("h264_metadata=video_full_range_flag=0:colour_primaries=1:"
+             "transfer_characteristics=1:matrix_coefficients=1")
+COLOR_TAG_MATRIX = "h264_metadata=video_full_range_flag=0:matrix_coefficients=1"
+
+# 截屏到编码器之间怎么走。每条路径自己带着三样，不能分开配：
+#   tail  ddagrab 后面的滤镜；
+#   color 画面配置消息里的 (色彩矩阵, 范围)：(1, 0) 是 BT.709 有限范围，(0, 0) 是「未指定」；
+#   tag   写进码流的色彩标记（码流滤镜），None 表示不标。标记必须和这条路径实际转出来的颜色一致，标错比不标更糟。
+Capture = collections.namedtuple("Capture", "tail color tag")
+CAPTURES = {
+    # 第 1 步起一直在用：swscale 默认转成 BT.601 有限范围，协议里没有 601 的取值，所以不标
+    "cpu": Capture("hwdownload,format=bgra,format=nv12", (0, 0), None),
+    # 同样在 CPU 上转，但写明 BT.709 有限范围（实测色条偏差 0）
+    "cpu709": Capture("hwdownload,format=bgra,scale=out_color_matrix=bt709:out_range=limited,format=nv12",
+                      (1, 0), COLOR_TAG),
+    # BGRA 直接给 h264_amf，转色在 AMF 里做（省 CPU）。它转成什么矩阵和范围要实测，测出来之前不标
+    # （color、tag 由里程碑 2 任务 7 的结论填，见 docs/notes/step2-m2-probe.md）
+    "bgra": Capture("hwdownload,format=bgra", (0, 0), None),
+}
+CAPTURE = "cpu"       # 默认的截屏路径
+ENC_ARGS = None       # 默认的编码参数；None 表示下面 encode_args 里按 bitrate_m 拼的那一组
+
+
+def path_color(capture=None):
+    """这条截屏路径的 (色彩矩阵, 范围)，填进画面配置消息。"""
+    return CAPTURES[CAPTURE if capture is None else capture].color
+
+
+def capture_args(capture, output_idx, fps):
+    """截屏那一段的命令行参数。"""
+    graph = f"ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse=0," + CAPTURES[capture].tail
+    return ["-fflags", "nobuffer", "-f", "lavfi", "-i", graph]
+
+
+def file_filter(capture):
+    """同一条转色路径用在文件或测试源输入上时 -vf 的值（不截屏；探测和离线筛选用）。"""
+    return CAPTURES[capture].tail.replace("hwdownload,", "", 1)
+
+
+def encode_args(bitrate_m=15, enc_args=None, capture=None):
+    """编码器那一段的命令行参数（从 -c:v 到 -f h264，不含输出），截屏和离线筛选共用。色彩标记跟着截屏路径走。"""
+    enc_args = ENC_ARGS if enc_args is None else enc_args
+    if enc_args is None:
+        enc_args = ["-usage", "ultralowlatency", "-rc", "cbr", "-b:v", f"{bitrate_m}M", "-maxrate", f"{bitrate_m + 5}M"]
+    tag = CAPTURES[CAPTURE if capture is None else capture].tag
+    return ["-c:v", "h264_amf", *enc_args, "-bf", "0", "-g", str(GOP),
+            "-bsf:v", (tag + "," if tag else "") + "dump_extra", "-flush_packets", "1", "-f", "h264"]
+
+
+def ffmpeg_cmd(ffmpeg, output_idx, fps=60, bitrate_m=15, capture=None, enc_args=None):
+    # ddagrab 之后必须 hwdownload：显卡帧直接给 h264_amf 在这个 ffmpeg 上不通（SubmitInput error 18，见 step2-m2-probe.md）
+    capture = CAPTURE if capture is None else capture
+    return [ffmpeg, "-hide_banner", "-loglevel", "error", *capture_args(capture, output_idx, fps),
+            *encode_args(bitrate_m, enc_args, capture), "pipe:1"]
 
 
 def parse_resolution(log):
