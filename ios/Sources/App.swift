@@ -22,6 +22,9 @@ final class ViewController: UIViewController, ServerDelegate {
     private let sendQueue = DispatchQueue(label: "control.send")  // 所有发往电脑的消息都从这里发，主线程和解码线程不碰 socket
     private var lastStats = CACurrentMediaTime()
     private var videoSize = CGSize(width: 1600, height: 1200)  // 只在主线程读写
+    /// 握手里不会变的字段：viewDidLoad 里（server.start() 之前）取一次，之后只读，网络线程直接拿。
+    /// 不在握手时回主线程取：握手耗时不能取决于主线程忙不忙（电脑端只等 1 秒）。
+    private var helloFields: [String: Any] = [:]
 
     override var prefersStatusBarHidden: Bool { return true }
 
@@ -47,6 +50,7 @@ final class ViewController: UIViewController, ServerDelegate {
             guard let self = self else { return }
             self.sendQueue.async { self.server.sendControl(Wire.keyframe(reason: reason, code: code, epoch: epoch)) }
         }
+        helloFields = ViewController.readHelloFields()
         server.delegate = self
         server.start()
         let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
@@ -108,20 +112,21 @@ final class ViewController: UIViewController, ServerDelegate {
         DispatchQueue.main.async { self.status.text = text; self.status.isHidden = text.isEmpty }
     }
 
-    func serverHelloFields() -> [String: Any] {
+    func serverHelloFields() -> [String: Any] { return helloFields }
+
+    /// 只在主线程调用（用到 UIScreen、UIDevice）。
+    private static func readHelloFields() -> [String: Any] {
         var sys = utsname()
         uname(&sys)
         let model = withUnsafeBytes(of: &sys.machine) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
-        var fields: [String: Any] = ["model": model, "wifi_ip": "", "features": [String]()]
-        fields["build"] = Bundle.main.object(forInfoDictionaryKey: "USBBuild") as? String ?? "dev"
-        let read = {
-            let px = UIScreen.main.nativeBounds.size
-            fields["os"] = UIDevice.current.systemVersion
-            fields["screen"] = [Int(max(px.width, px.height)), Int(min(px.width, px.height))]
-            fields["refresh"] = UIScreen.main.maximumFramesPerSecond
-        }
-        if Thread.isMainThread { read() } else { DispatchQueue.main.sync(execute: read) }
-        return fields
+        let px = UIScreen.main.nativeBounds.size
+        return [
+            "model": model, "wifi_ip": "", "features": [String](),
+            "build": Bundle.main.object(forInfoDictionaryKey: "USBBuild") as? String ?? "dev",
+            "os": UIDevice.current.systemVersion,
+            "screen": [Int(max(px.width, px.height)), Int(min(px.width, px.height))],
+            "refresh": UIScreen.main.maximumFramesPerSecond,
+        ]
     }
 
     func serverControlUp() { decoder.reset() }

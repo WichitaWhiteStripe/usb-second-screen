@@ -35,6 +35,7 @@ final class Connection {
             var off = 0
             while off < message.count {
                 let n = Darwin.send(fd, raw.baseAddress! + off, message.count - off, 0)
+                if n < 0 && errno == EINTR { continue }  // 被信号打断：重试，不当断线
                 if n <= 0 {
                     if off > 0 || (errno != EAGAIN && errno != EWOULDBLOCK) { shutdown(fd, SHUT_RDWR) }
                     return
@@ -66,12 +67,24 @@ final class Connection {
         let ok = data.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) -> Bool in
             while off < count {
                 let n = recv(fd, raw.baseAddress! + off, count - off, 0)
+                if n < 0 && errno == EINTR { continue }  // 被信号打断：重试，不当断线
                 if n <= 0 { return false }
                 off += n
             }
             return true
         }
         return ok ? data : nil
+    }
+
+    /// 对端是否已经关掉了连接（不阻塞、不取走数据）。只在读线程里调用。
+    /// recv 返回 0 才算已关；暂时没有数据（EAGAIN）或对端已经发来后续数据都算连接还活着。
+    func peerClosed() -> Bool {
+        var b: UInt8 = 0
+        while true {
+            let n = recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT)
+            if n < 0 && errno == EINTR { continue }
+            return n == 0
+        }
     }
 
     /// 读一条完整消息；连接断开、接收超时、长度超过上限都返回 nil（调用方随即结束这条连接）。
@@ -93,9 +106,11 @@ final class Server {
     private var video: Connection?
     private var clock = ClockSync()
     private var pingSeq: UInt32 = 0
-    /// 画面消息的交付（serverConfig / serverFrame）和会话切换（serverControlUp / serverControlDown）互斥：
+    /// 画面消息的交付（serverConfig / serverFrame）和会话切换互斥：
     /// 会话一换，旧画面连接上还在路上的配置和帧就不再交给解码器（否则旧世代号会盖住新会话的世代 1）。
-    /// 加锁顺序：先 videoGate 再 stateLock。
+    /// 控制连接的登记 / 注销和随之的 serverControlUp / serverControlDown、状态文字在同一段里做完，
+    /// 所以旧会话的「断开」不会排到新会话的「建立」后面。
+    /// 加锁顺序：先 videoGate 再 stateLock；delegate 的回调里不能再进 Server 里会拿 videoGate 的地方。
     private let videoGate = NSLock()
 
     func start() {
@@ -208,6 +223,9 @@ final class Server {
             notice("请更新电脑端")
             return
         }
+        // App 挂起期间电脑端每轮握手超时后关掉的连接会积在 accept 队列里，握手内容完好；
+        // 回到前台再处理它们时不能当成新会话（否则会顶掉真正在用的会话）：对端已关就直接结束，什么都不发。
+        if conn.peerClosed() { return }
         var mine = delegate?.serverHelloFields() ?? [:]
         mine["protocol"] = Wire.version
         mine["role"] = role
@@ -226,20 +244,20 @@ final class Server {
     }
 
     private func runControl(_ conn: Connection, _ sid: String) {
+        conn.setReceiveTimeout(seconds: 3)  // 3 秒内控制连接上没收到任何消息就判定断线
+        videoGate.lock()  // 等旧画面连接手上那条消息交付完；之后它的消息不再交付
         stateLock.lock()
         let oldControl = control, oldVideo = video
         session = sid; control = conn; video = nil
         clock.reset()
         stateLock.unlock()
+        delegate?.serverControlUp()
+        delegate?.serverStateChanged("")
+        videoGate.unlock()
         // 新的顶掉旧的：旧会话的全部连接关掉
         oldControl?.send(Wire.bye(reason: 2, text: "被新会话顶掉"))
         oldControl?.shutdownNow()
         oldVideo?.shutdownNow()
-        conn.setReceiveTimeout(seconds: 3)  // 3 秒内控制连接上没收到任何消息就判定断线
-        videoGate.lock()  // 等旧画面连接手上那条消息交付完；之后它的消息不再交付
-        delegate?.serverControlUp()
-        videoGate.unlock()
-        delegate?.serverStateChanged("")
         loop: while let m = conn.readMessage() {
             switch Msg(rawValue: m.type) {
             case .ping?:
@@ -260,18 +278,18 @@ final class Server {
                 break  // 不认识的消息类型：跳过
             }
         }
+        videoGate.lock()
         stateLock.lock()
         var orphan: Connection?
         let stillMine = control === conn
         if stillMine { control = nil; session = nil; orphan = video; video = nil }
         stateLock.unlock()
-        orphan?.shutdownNow()  // 控制连接断：整个会话结束，画面连接一并关掉
-        if stillMine {
-            videoGate.lock()
+        if stillMine {  // 已被新会话顶掉的不报「断开」：新会话的「建立」已经报过了
             delegate?.serverControlDown()
-            videoGate.unlock()
             delegate?.serverStateChanged("连接断开，等待电脑重连")
         }
+        videoGate.unlock()
+        orphan?.shutdownNow()  // 控制连接断：整个会话结束，画面连接一并关掉
     }
 
     private func runVideo(_ conn: Connection, _ sid: String) {

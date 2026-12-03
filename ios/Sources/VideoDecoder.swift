@@ -74,7 +74,8 @@ final class VideoDecoder {
         if let e = epoch, !Wire.isNewer(c.epoch, than: e) { return }
         teardown()
         epoch = c.epoch
-        lock.lock(); lastGood = CACurrentMediaTime(); lock.unlock()
+        // 新世代：要完整帧的限频从头算。电脑端按世代去重，上个世代刚要过不该把这个世代的请求压掉
+        lock.lock(); lastGood = CACurrentMediaTime(); lastRequest = 0; lock.unlock()
         var fmt: CMFormatDescription?
         let sps = c.sps, pps = c.pps
         // 空的参数集建不了会话（空 Data 也没有可取的地址）：按「会话建不起来」处理
