@@ -113,5 +113,9 @@ LABELS = [
 ]
 
 
+def _fmt(v):
+    return round(v, 2) if isinstance(v, float) else v
+
+
 def format_summary(s):
-    return "\n".join(f"{label}: {s.get(key)}" for key, label in LABELS)
+    return "\n".join(f"{label}: {_fmt(s.get(key))}" for key, label in LABELS)

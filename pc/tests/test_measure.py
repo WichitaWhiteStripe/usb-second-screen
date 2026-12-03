@@ -85,6 +85,16 @@ class SummarizeTest(unittest.TestCase):
         self.assertIn("每帧字节 最大: 5000", text)
         self.assertEqual(len(text.splitlines()), len(measure.LABELS))
 
+    def test_format_rounds_floats_to_two_decimals(self):
+        s = {key: None for key, _ in measure.LABELS}
+        s["hook_ms_mean"], s["fps_median"], s["bytes_max"] = 13.254999999999999, 60.0, 5000
+        text = measure.format_summary(s)
+        self.assertIn("事件到回调入口延迟 ms 平均（分辨率约 15.6 ms）: 13.25", text)
+        self.assertNotIn("13.254999", text)
+        self.assertIn("解码帧率中位: 60.0", text)
+        self.assertIn("每帧字节 最大: 5000", text)
+        self.assertIn("解码帧率最低: None", text)
+
 
 if __name__ == "__main__":
     unittest.main()
