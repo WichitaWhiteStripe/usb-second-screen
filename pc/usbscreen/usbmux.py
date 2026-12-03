@@ -2,6 +2,7 @@
 import plistlib
 import socket
 import struct
+import threading
 
 ADDR = ("127.0.0.1", 27015)
 _BASE = {"ClientVersionString": "usb-second-screen", "ProgName": "usb-second-screen"}
@@ -22,8 +23,7 @@ def _recv_exact(sock, n):
     return buf
 
 
-def _request(sock, msg, tag):
-    sock.sendall(pack_request(msg, tag))
+def _read_plist(sock):
     length = struct.unpack("<IIII", _recv_exact(sock, 16))[0]
     if length < 16:
         raise ConnectionError(f"usbmux 回复长度非法：{length}")
@@ -34,6 +34,11 @@ def _request(sock, msg, tag):
     if not isinstance(reply, dict):
         raise ConnectionError("usbmux 回复不是字典")
     return reply
+
+
+def _request(sock, msg, tag):
+    sock.sendall(pack_request(msg, tag))
+    return _read_plist(sock)
 
 
 def list_devices():
@@ -66,3 +71,85 @@ def connect(device_id, port):
         s.close()
         raise
     return s
+
+
+def parse_event(msg):
+    """Listen 之后服务推来的一条消息 → ("attached", 设备号, 连接方式) / ("detached", 设备号, "")；别的消息返回 None。"""
+    kind, dev = msg.get("MessageType"), msg.get("DeviceID")
+    if not isinstance(dev, int):
+        return None
+    if kind == "Attached":
+        props = msg.get("Properties")
+        return "attached", dev, props.get("ConnectionType", "") if isinstance(props, dict) else ""
+    if kind == "Detached":
+        return "detached", dev, ""
+    return None
+
+
+def listen():
+    """订阅设备接入和拔出：生成器，逐条产出 parse_event 的结果。
+
+    订阅成功后服务会先把已经接着的设备各推一条 Attached。连接断开或服务拒绝时抛 ConnectionError / OSError。
+    """
+    s = socket.create_connection(ADDR, timeout=3)
+    try:
+        reply = _request(s, {"MessageType": "Listen"}, 3)
+        if reply.get("Number") != 0:
+            raise ConnectionError(f"usbmux Listen 返回 {reply.get('Number')}")
+        s.settimeout(None)
+        while True:
+            ev = parse_event(_read_plist(s))
+            if ev is not None:
+                yield ev
+    finally:
+        s.close()
+
+
+class DeviceWatcher:
+    """后台线程跟踪现在接着哪些 USB 设备。
+
+    平时靠 Listen 订阅；订阅断了就查一次设备列表、等 POLL 秒再重新订阅，等于退回轮询。
+    """
+
+    POLL = 0.5
+
+    def __init__(self):
+        self._ids = []
+        self.changed = threading.Event()  # 设备列表每变一次置位一次；使用方 wait 之后自己 clear
+        self._stop = threading.Event()
+
+    def start(self):
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def stop(self):
+        self._stop.set()
+
+    def device(self):
+        """当前接着的第一个 USB 设备号；没有返回 None。"""
+        ids = self._ids
+        return ids[0] if ids else None
+
+    def _set(self, ids):
+        if ids != self._ids:
+            self._ids = ids
+            self.changed.set()
+
+    def _run(self):
+        while not self._stop.is_set():
+            try:
+                for kind, dev, conn in listen():
+                    ids = list(self._ids)
+                    if kind == "attached" and conn == "USB" and dev not in ids:
+                        ids.append(dev)
+                    elif kind == "detached" and dev in ids:
+                        ids.remove(dev)
+                    self._set(ids)
+                    if self._stop.is_set():
+                        return
+            except (ConnectionError, OSError):
+                pass
+            try:
+                self._set([d["id"] for d in list_devices() if d["conn"] == "USB"])
+            except (ConnectionError, OSError):
+                self._set([])
+            self._stop.wait(self.POLL)
