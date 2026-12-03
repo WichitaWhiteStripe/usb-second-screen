@@ -31,6 +31,7 @@ CANDIDATES = {
     "high_hrd_au": _HIGH + ["-enforce_hrd", "1", "-max_au_size", "400000"],   # 单帧上限 400000 比特 = 50 KB
     "high_vbaq": _HIGH + ["-vbaq", "1"],
     "high_10m": ["-usage", "ultralowlatency", "-profile:v", "high", "-rc", "cbr", "-b:v", "10M", "-maxrate", "15M"],
+    "base_preanalysis": _BASE + ["-preanalysis", "1"],      # 显式打开预分析（未核实项 17：默认值到底开没开）
     "high_25m": ["-usage", "ultralowlatency", "-profile:v", "high", "-rc", "cbr", "-b:v", "25M", "-maxrate", "30M"],
 }
 _ALWAYS = ["-frame_skipping", "0", "-filler_data", "0"]
@@ -47,12 +48,15 @@ def _abs(program):
     return os.path.abspath(program) if os.path.dirname(program) else program
 
 
+_COLORSPACE = {"bt709": "bt709", "bt601": "bt470bg"}   # setparams 的矩阵名；只改标签、不换算，和 [ref] 支路的标签一致，滤镜图里就不会自动插 scale
+
+
 def psnr_cmd(ffmpeg, encoded, ref, fps, matrix, full, stats_name):
     """编码结果对参考片段逐帧算 PSNR。参考片段按码流实际用的矩阵和范围转成 4:2:0 再比，否则亮度本身就对不上。
 
     stats_name 是相对文件名（调用方把工作目录设到输出目录）：Windows 盘符里的冒号在滤镜参数里要转义，绕开它。
     """
-    graph = (f"[0:v]setpts=N/({fps}*TB)[enc];"
+    graph = (f"[0:v]setpts=N/({fps}*TB),setparams=colorspace={_COLORSPACE[matrix]}:range={'pc' if full else 'tv'}[enc];"
              f"[1:v]setpts=N/({fps}*TB),scale=out_color_matrix={matrix}:out_range={'full' if full else 'limited'},"
              f"format=yuv420p[ref];[enc][ref]psnr=stats_file={stats_name}")
     return [ffmpeg, "-hide_banner", "-loglevel", "error", "-r", str(fps), "-i", encoded, "-i", ref,
@@ -99,6 +103,25 @@ def format_row(name, r):
             f"{r['segments']['静止']['mbps']} | {c.get('hlines')}/{c.get('vlines')}/{c.get('checker')} | {c.get('psnr')}")
 
 
+def _chart_frame(run, ffmpeg, cin, capture, enc_args, cenc, craw, fps, want):
+    """测试图编一小段、取最后一帧的前 want 字节。返回 (数据, None)；失败返回 (None, 原因)，不抛异常。"""
+    r = run(encode_cmd(ffmpeg, cin, capture, enc_args, cenc), capture_output=True, text=True, errors="replace")
+    if r.returncode != 0:
+        return None, f"编码失败：{(r.stderr or '').strip()[-300:]}"
+    r = run(last_frame_cmd(ffmpeg, cenc, CHART_SECONDS * fps - 1, craw), capture_output=True, text=True, errors="replace")
+    if r.returncode != 0:
+        return None, f"取帧失败：{(r.stderr or '').strip()[-300:]}"
+    try:
+        with open(craw, "rb") as f:
+            data = f.read(want)
+        os.remove(craw)
+    except OSError as e:
+        return None, f"取帧结果读不出：{e}"
+    if len(data) != want:
+        return None, f"取帧结果长度不对：要 {want} 字节，实际 {len(data)}（码流可能没有那么多帧）"
+    return data, None
+
+
 def screen(ffmpeg, ffprobe, ref, out_dir, fps, size, capture, matrix, full, names=None, run=subprocess.run, log=print):
     """跑一遍离线筛选，返回 {候选名: 结果字典}，同时逐行 log 出表格。
 
@@ -129,18 +152,22 @@ def screen(ffmpeg, ffprobe, ref, out_dir, fps, size, capture, matrix, full, name
             continue
         with open(os.path.join(out_dir, stats), encoding="utf-8", errors="replace") as f:
             values = quality.parse_psnr_stats(f)
-        sizes = parse_sizes(run(sizes_cmd(ffprobe, enc), capture_output=True, text=True, errors="replace").stdout)
+        r = run(sizes_cmd(ffprobe, enc), capture_output=True, text=True, errors="replace")
+        if r.returncode != 0:
+            log(f"{name} | ffprobe 读帧大小失败：{(r.stderr or '').strip()[-300:]}")
+            continue
+        sizes = parse_sizes(r.stdout)
         res = {"encode_fps": round(len(sizes) / took, 1) if took > 0 else None,
                "segments": quality.segment_stats(values, sizes, fps, SEGMENTS),
-               "settle": quality.settle_frames(values, SETTLE_AT_S * fps),
+               "settle": quality.settle_frames(values[:int(SEGMENTS[1][2] * fps)], SETTLE_AT_S * fps),   # 只看静止段：后面拖窗口、放视频的跌落不算
                "bytes_max_kb": round(max(sizes) / 1024, 1) if sizes else None, "frames": len(sizes)}
         cenc, craw = os.path.join(out_dir, f"{name}.chart.h264"), os.path.join(out_dir, f"{name}.chart.yuv")
         cin = ["-loop", "1", "-framerate", str(fps), "-t", str(CHART_SECONDS), "-i", chart]
-        if run(encode_cmd(ffmpeg, cin, capture, CANDIDATES[name], cenc), capture_output=True).returncode == 0 and \
-                run(last_frame_cmd(ffmpeg, cenc, CHART_SECONDS * fps - 1, craw), capture_output=True).returncode == 0:
-            with open(craw, "rb") as f:
-                res["chart"] = chart_metrics(f.read(w * h), w, h, matrix, full)
-            os.remove(craw)
+        data, why = _chart_frame(run, ffmpeg, cin, capture, CANDIDATES[name], cenc, craw, fps, w * h)
+        if data is None:
+            log(f"{name} | 测试图失败：{why}")
+        else:
+            res["chart"] = chart_metrics(data, w, h, matrix, full)
         results[name] = res
         log(format_row(name, res))
     return results
@@ -163,43 +190,62 @@ def bar_samples(yuv, w, h):
     return out
 
 
-def probe_paths(ffmpeg, out_dir, fps, size, names=None, enc_args=None, run=subprocess.run, log=print):
+def _verdict(ranked):
+    """classify_bars 的排序结果 → (最优偏差, 次优偏差, 判不出)。最优偏差大于 3，或与次优相差不到 3，就判不出。"""
+    err, second = ranked[0][0], ranked[1][0]
+    return err, second, err > 3 or second - err < 3
+
+
+def probe_paths(ffmpeg, out_dir, fps, size, names=None, enc_args=None, run=subprocess.run, log=print, ffprobe=None):
     """逐条试 video.CAPTURES 里的转色路径，输入用测试图和 ffmpeg 自带的测试源（不截屏）。
 
-    每条路径报：能不能跑（不能就贴 ffmpeg 报错的末尾）、码流实际的色彩矩阵和范围（从色条判别；路径带的色彩标记也写进码流，
-    留下的 path-<名字>.h264 可以用 ffprobe 看标记读不读得到）、
+    每条路径报：能不能跑（不能就贴 ffmpeg 报错的末尾）、码流实际的色彩矩阵和范围（从色条判别，同时报次优偏差；
+    最优偏差大于 3 或与次优相差不到 3 就写「判不出」；路径带的色彩标记也写进码流，
+    留下的 path-<名字>.h264 可以用 ffprobe 看标记读不读得到；给了 ffprobe 就顺带读 color_range，读到 pc（全范围）时行尾提醒）、
     1 像素线对的对比度、每帧占多少 CPU 毫秒（含生成测试源的开销，各路径相同，只用来互相比）。
     enc_args 不给就用 CANDIDATES["base"]（想试给编码器加色彩选项时用）。返回 {路径名: 结果字典或 None}。
     """
     enc = CANDIDATES["base"] if enc_args is None else enc_args
     ffmpeg, out_dir = _abs(ffmpeg), os.path.abspath(out_dir)
+    ffprobe = _abs(ffprobe) if ffprobe else None
     os.makedirs(out_dir, exist_ok=True)
     w, h = size
     chart = os.path.join(out_dir, "chart.ppm")
     with open(chart, "wb") as f:
         f.write(measure_ui.chart_ppm(w, h))
     results = {}
-    log("路径 | 能否用 | 色彩矩阵与范围（色条最大偏差） | 线对对比度 横/竖/棋盘 | 每帧 CPU ms")
+    log("路径 | 能否用 | 色彩矩阵与范围（色条最大偏差，次优偏差） | 线对对比度 横/竖/棋盘 | 每帧 CPU ms")
     for name in names or video.CAPTURES:
         cenc, craw = os.path.join(out_dir, f"path-{name}.h264"), os.path.join(out_dir, f"path-{name}.yuv")
         cin = ["-loop", "1", "-framerate", str(fps), "-t", str(CHART_SECONDS), "-i", chart]
-        r = run(encode_cmd(ffmpeg, cin, name, enc, cenc), capture_output=True, text=True, errors="replace")
-        if r.returncode != 0 or \
-                run(last_frame_cmd(ffmpeg, cenc, CHART_SECONDS * fps - 1, craw), capture_output=True).returncode != 0:
+        # 注意：这里取的是整帧（含色度），长度 w*h*3//2；_chart_frame 校验长度
+        yuv, why = _chart_frame(run, ffmpeg, cin, name, enc, cenc, craw, fps, w * h * 3 // 2)
+        if yuv is None:
             results[name] = None
-            log(f"{name} | 不能用：{(r.stderr or '').strip()[-300:]}")
+            log(f"{name} | 不能用：{why}")
             continue
-        with open(craw, "rb") as f:
-            yuv = f.read(w * h * 3 // 2)
-        os.remove(craw)
-        err, matrix, full = quality.classify_bars(bar_samples(yuv, w, h), measure_ui.BARS)[0]
+        ranked = quality.classify_bars(bar_samples(yuv, w, h), measure_ui.BARS)
+        err, matrix, full = ranked[0]
+        _, second, unsure = _verdict(ranked)
         m = chart_metrics(yuv[:w * h], w, h, matrix, full)
         src = ["-f", "lavfi", "-i", f"testsrc2=size={w}x{h}:rate={fps}", "-t", str(PROBE_SECONDS)]
         cmd = encode_cmd(ffmpeg, src, name, enc, os.path.join(out_dir, f"path-{name}-load.h264"))
         cmd[cmd.index("error")] = "info"   # -benchmark 的结果按 info 级别打印
         b = _BENCH.search(run(cmd[:1] + ["-benchmark"] + cmd[1:], capture_output=True, text=True, errors="replace").stderr or "")
         cpu = round((float(b.group(1)) + float(b.group(2))) * 1000 / (PROBE_SECONDS * fps), 2) if b else None
-        results[name] = {"matrix": matrix, "full": full, "bars_err": err, "chart": m, "cpu_ms": cpu}
-        log(f"{name} | 能用 | {matrix} {'全' if full else '有限'}范围（{err}） | "
-            f"{m['hlines']}/{m['vlines']}/{m['checker']} | {cpu}")
+        rng = None
+        note = ""
+        if ffprobe:
+            r = run([ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=color_range",
+                     "-of", "csv=p=0", cenc], capture_output=True, text=True, errors="replace")
+            rng = r.stdout.strip().rstrip(",") if r.returncode == 0 else None
+            if rng == "pc":
+                note = " | 色条判别不可信，以 iPad 回传为准"      # 码流标了全范围：色条判别的前提不成立
+            elif r.returncode != 0:
+                note = f" | ffprobe 读 color_range 失败：{(r.stderr or '').strip()[-120:]}"
+        results[name] = {"matrix": matrix, "full": full, "bars_err": err, "second_err": second, "unsure": unsure,
+                         "color_range": rng, "chart": m, "cpu_ms": cpu}
+        verdict = (f"判不出（最优 {err}，次优 {second}；暂按 {matrix} {'全' if full else '有限'}范围）" if unsure
+                   else f"{matrix} {'全' if full else '有限'}范围（{err}，次优 {second}）")
+        log(f"{name} | 能用 | {verdict} | {m['hlines']}/{m['vlines']}/{m['checker']} | {cpu}{note}")
     return results

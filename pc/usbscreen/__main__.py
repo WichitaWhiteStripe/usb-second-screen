@@ -235,6 +235,13 @@ def parse_size(text):
     return (int(w), int(h)) if w.isdigit() and h.isdigit() and int(w) > 0 and int(h) > 0 else None
 
 
+def offline_color(capture, matrix=None, full_range=False):
+    """offline 没指定矩阵、范围时，按截屏路径配置里的 color 推：(1, 0) 是 BT.709 有限范围，(0, 0)（未指定）是 swscale 默认的 BT.601 有限范围。"""
+    from . import video
+    code, rng = video.CAPTURES[capture].color
+    return matrix or ("bt709" if code == 1 else "bt601"), full_range or rng == 1
+
+
 def replay(a, ap):
     """measure replay：把一个 .h264 文件按给定帧率推给 iPad，放 --minutes 分钟，最后打印汇总。不截屏，哪个平台都能跑。"""
     from . import measure, video
@@ -280,8 +287,8 @@ def main(argv=None):
     ap.add_argument("--ref", help="offline：无损参考片段")
     ap.add_argument("--out", default=os.path.join("..", ".superpowers", "m2", "offline"),
                     help="offline：输出目录（各候选的码流和 PSNR 记录；默认在仓库里已被忽略的 .superpowers 下）")
-    ap.add_argument("--matrix", choices=["bt709", "bt601"], default="bt709", help="offline：码流实际用的色彩矩阵")
-    ap.add_argument("--full-range", action="store_true", help="offline：码流是全范围（默认有限范围）")
+    ap.add_argument("--matrix", choices=["bt709", "bt601"], help="offline：码流实际用的色彩矩阵（不写就按 --capture 路径的色彩推）")
+    ap.add_argument("--full-range", action="store_true", help="offline：码流是全范围（不写就按 --capture 路径推）")
     ap.add_argument("--only", help="offline：只跑这几个候选，逗号分隔")
     ap.add_argument("--paths", action="store_true", help="offline：不筛编码参数，改为逐条试截屏到编码器的转色路径")
     ap.add_argument("--ffmpeg", default=r"bin\ffmpeg.exe")
@@ -307,13 +314,17 @@ def main(argv=None):
         size, names = parse_size(a.size), a.only.split(",") if a.only else None
         if a.paths and size is not None:
             offline.probe_paths(a.ffmpeg, a.out, a.fps, size, names=[a.capture] if a.capture else None,
-                                enc_args=shlex.split(a.enc_args) if a.enc_args else None)
+                                enc_args=shlex.split(a.enc_args) if a.enc_args else None,
+                                ffprobe=os.path.join(os.path.dirname(a.ffmpeg), "ffprobe.exe"))
             return
         if not a.ref or size is None or any(n not in offline.CANDIDATES for n in names or []):
             ap.error(f"offline 要 --ref <参考片段>、--size 形如 2048x1536；--only 可选：{'、'.join(offline.CANDIDATES)}")
         ffprobe = os.path.join(os.path.dirname(a.ffmpeg), "ffprobe.exe")
-        offline.screen(a.ffmpeg, ffprobe, a.ref, a.out, a.fps, size, a.capture or video.CAPTURE, a.matrix,
-                       a.full_range, names=names)
+        capture = a.capture or video.CAPTURE
+        matrix, full = offline_color(capture, a.matrix, a.full_range)
+        print(f"离线筛选：截屏路径 {capture}，按 {matrix} {'全' if full else '有限'}范围算 PSNR"
+              f"（{'命令行指定' if a.matrix or a.full_range else '按该路径的色彩推'}）", flush=True)
+        offline.screen(a.ffmpeg, ffprobe, a.ref, a.out, a.fps, size, capture, matrix, full, names=names)
         return
     a.switch = not a.keep_display
     if a.command == "measure" and a.arg == "replay":
