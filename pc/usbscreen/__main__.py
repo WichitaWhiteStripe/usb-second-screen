@@ -2,8 +2,6 @@ import argparse
 import sys
 import time
 
-from . import cursor, session, usbmux, video
-
 WIDTH, HEIGHT, PORT = 1600, 1200, 27100
 
 
@@ -17,12 +15,33 @@ def reconfigure_output():
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 
-def main():
+def main(argv=None):
     reconfigure_output()
     ap = argparse.ArgumentParser(prog="usbscreen")
-    ap.add_argument("command", choices=["run", "probe"])
+    ap.add_argument("command", choices=["run", "probe", "measure", "summarize"])
+    ap.add_argument("arg", nargs="?", help="measure 后跟 timer 或 chart；summarize 后跟日志文件路径")
     ap.add_argument("--ffmpeg", default=r"bin\ffmpeg.exe")
-    a = ap.parse_args()
+    ap.add_argument("--scale", type=int, default=150, help="measure chart：虚拟屏的 Windows 缩放百分比")
+    a = ap.parse_args(argv)
+    if a.command == "summarize":
+        if not a.arg:
+            ap.error("summarize 后面要跟日志文件路径")
+        from . import measure  # 汇总只用纯计算，WSL 上也能跑
+        with open(a.arg, encoding="utf-8", errors="replace") as f:
+            print(measure.format_summary(measure.summarize_log(f)))
+        return
+    from . import cursor  # 以下都要 Windows：延迟导入，别的平台跑测试时不报错
+    if a.command == "measure":
+        if a.arg not in ("timer", "chart"):
+            ap.error("measure 后面要跟 timer 或 chart")
+        from . import measure_ui
+        rect = cursor.monitor_rect(WIDTH, HEIGHT)
+        if a.arg == "timer":
+            measure_ui.run_timer(rect, cursor.primary_size())
+        else:
+            measure_ui.run_chart(rect, a.scale)
+        return
+    from . import session, usbmux, video
     out = video.find_output(a.ffmpeg, WIDTH, HEIGHT)
     rect = cursor.monitor_rect(WIDTH, HEIGHT)
     log(f"虚拟屏 ddagrab output_idx={out}，桌面矩形 {rect}")
