@@ -42,9 +42,20 @@ class LatencyProbeTest(unittest.TestCase):
         self.assertIsNone(pr.on_result(31, 250, 1, 2, 3, None))            # 还没对时
         self.assertIsNone(pr.on_result(31, 250, 1, 2, 0, OFFSET))          # 这帧没显示
         self.assertIsNone(pr.on_result(999, 250, 1, 2, 3, OFFSET))         # 不认识的帧
-        self.assertIsNone(pr.on_result(10, 250, 1, 2, 3, OFFSET))          # 这帧在翻转之前就输出了
+        t10 = 10 * 16_667
+        self.assertIsNone(pr.on_result(10, 250, OFFSET + t10 + 1_000, OFFSET + t10 + 2_000, OFFSET + t10 + 3_000,
+                                       OFFSET))                            # 这帧在翻转之前就输出了
         self.assertEqual(pr.samples, [])
         self.assertFalse(pr.done)
+
+    def test_flip_just_after_the_frame_is_not_paired_with_it(self):
+        pr = LatencyProbe()
+        feed_frames(pr, flip_seq=31)
+        t10 = 10 * 16_667
+        pr.on_flip(t10 + 1_000, True)                                  # 翻转比这帧输出晚 1 ms（在时钟容差内）
+        self.assertIsNone(pr.on_result(10, 250, OFFSET + t10 + 2_000, OFFSET + t10 + 3_000, OFFSET + t10 + 4_000,
+                                       OFFSET))
+        self.assertEqual((pr.samples, pr.dropped_clock, pr.dropped_cross), ([], 0, 0))
 
     def test_none_offset_is_safe_and_flip_stays_pairable(self):
         pr = LatencyProbe()
@@ -120,16 +131,45 @@ class LatencyProbeTest(unittest.TestCase):
 
     def test_big_frame_must_come_after_the_flip(self):
         pr = LatencyProbe()
+        for i in range(40):                                            # 翻转前后各有一个大帧：seq 20 和 seq 31
+            pr.on_frame(i, i * 16_667, 60000 if i in (20, 31) else 900)
+        t_out = 31 * 16_667
+        pr.on_flip(25 * 16_667, True)
+        s = pr.on_result(31, 200, t_out + 2_000 + OFFSET, t_out + 16_000 + OFFSET, t_out + 30_000 + OFFSET, OFFSET)
+        self.assertTrue(s["big_frame_agrees"])                         # 翻转之前的大帧（seq 20）不能抢走「第一个大帧」
+
+    def test_flip_before_the_first_frame_is_dropped_as_cross_epoch(self):
+        pr = LatencyProbe()
+        pr.on_flip(0, True)                                            # 探针第一帧到来之前：中间有编码器启动
+        for i in range(40):
+            pr.on_frame(i, 5_000_000 + i * 16_667, 60000 if i == 20 else 900)
+        t_out = 5_000_000 + 20 * 16_667
+        self.assertIsNone(pr.on_result(20, 200, t_out + OFFSET + 1_000, t_out + OFFSET + 2_000, t_out + OFFSET + 3_000,
+                                       OFFSET))
+        self.assertEqual((pr.samples, pr.dropped_cross), ([], 1))
+
+    def test_single_frame_epochs_still_reset(self):
+        pr = LatencyProbe()
+        pr.on_frame(0, 1_000_000, 60000)                               # 旧世代只有 seq 0
+        pr.on_flip(1_001_000, True)
+        pr.on_frame(0, 2_000_000, 60000)                               # 新世代也是 seq 0：必须当作重置
+        self.assertIsNone(pr.on_result(0, 200, 2_001_000 + OFFSET, 2_002_000 + OFFSET, 2_003_000 + OFFSET, OFFSET))
+        self.assertEqual(pr.dropped_cross, 1)
+
+    def test_negative_segment_beyond_tolerance_is_dropped(self):
+        pr = LatencyProbe()
         feed_frames(pr, flip_seq=31)
-        pr.on_flip(31 * 16_667 + 5_000, True)                         # 翻转在大帧输出之后：大帧不算
-        s = pr.on_result(32, 250, OFFSET + 600_000, OFFSET + 610_000, OFFSET + 620_000, OFFSET)
-        self.assertFalse(s["big_frame_agrees"])
+        t_out = 31 * 16_667
+        pr.on_flip(t_out - 12_000, True)
+        self.assertIsNone(pr.on_result(31, 200, t_out - 2_500 + OFFSET, t_out + 16_000 + OFFSET,
+                                       t_out + 30_000 + OFFSET, OFFSET))
+        self.assertEqual((pr.samples, pr.dropped_clock), ([], 1))
 
     def test_epoch_first_frame_is_not_the_big_frame(self):
         pr = LatencyProbe()
         for i in range(40):
             pr.on_frame(i, 10_000_000 + i * 16_667, 90000 if i == 0 else (60000 if i == 20 else 900))
-        pr.on_flip(10_000_000 - 1, True)                               # 翻转早于世代首帧；首帧是 IDR，不能算大帧
+        pr.on_flip(10_000_000, True)                                   # 与世代首帧同一时刻；首帧是 IDR，不能算大帧
         t_out = 10_000_000 + 20 * 16_667
         s = pr.on_result(20, 200, t_out + OFFSET + 1, t_out + OFFSET + 2, t_out + OFFSET + 3, OFFSET)
         self.assertTrue(s["big_frame_agrees"])

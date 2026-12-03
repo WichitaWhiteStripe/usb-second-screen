@@ -24,7 +24,7 @@ class LatencyProbe:
         self._flips = collections.deque(maxlen=8)     # (翻转调用返回的时刻（电脑时钟）, 翻成白色?)
         self._frames = collections.deque(maxlen=600)  # 当前世代的 (seq, t_out, 字节数)；seq 每个世代从 0 重编号
         self._first_seq = None                        # 当前世代首帧的 seq（IDR，必然是大帧，交叉检查要跳过）
-        self._reset_t = None                          # 最近一次世代重置（编码器重启）时首帧的 t_out
+        self._reset_t = None                          # 当前世代首帧的 t_out（含第一个世代；之前的翻转配不上）
         self.dropped_clock = 0                        # 因时钟异常丢弃的条数
         self.dropped_cross = 0                        # 因翻转与帧之间夹着编码器重启丢弃的条数
 
@@ -40,8 +40,8 @@ class LatencyProbe:
         with self._lock:
             if self._frames and seq <= self._frames[-1][0]:  # seq 没有接着往上：新世代，旧帧不能再用
                 self._frames.clear()
+            if not self._frames:                             # 每个世代（含第一个）的首帧：记下重置时刻
                 self._reset_t = t_out_us
-            if not self._frames:
                 self._first_seq = seq
             self._frames.append((seq, t_out_us, size))
 
