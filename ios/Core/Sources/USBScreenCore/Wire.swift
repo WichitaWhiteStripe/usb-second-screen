@@ -114,17 +114,48 @@ enum Wire {
         var p = Data([reason]); p.append(Data(text.utf8))
         return message(.bye, p)
     }
-    static func stats(_ fields: [String: Any]) -> Data {
-        return message(.stats, (try? JSONSerialization.data(withJSONObject: fields)) ?? Data("{}".utf8))
-    }
-    static func hello(_ fields: [String: Any]) -> Data {
-        return message(.hello, (try? JSONSerialization.data(withJSONObject: fields)) ?? Data("{}".utf8))
+    static func stats(_ fields: [String: Any]) -> Data { return message(.stats, json(fields)) }
+    static func hello(_ fields: [String: Any]) -> Data { return message(.hello, json(fields)) }
+
+    /// 不能转成 JSON 的内容（如 NaN）给 "{}"。要先用 isValidJSONObject 判断：
+    /// data(withJSONObject:) 对不合法的对象抛的是 NSException，try? 接不住，会直接崩。
+    private static func json(_ fields: [String: Any]) -> Data {
+        guard JSONSerialization.isValidJSONObject(fields),
+              let d = try? JSONSerialization.data(withJSONObject: fields) else { return Data("{}".utf8) }
+        return d
     }
 
     // MARK: iPad 收到的消息（参数是消息内容，不含 5 字节头；内容不合法返回 nil）
     // 定长消息的内容比格式长时忽略多出的部分（以后加可选字段），与电脑端一致。
     static func parseHello(_ p: Data) -> [String: Any]? {
+        guard helloShapeOK(p) else { return nil }
         return (try? JSONSerialization.jsonObject(with: p)) as? [String: Any]
+    }
+
+    static let helloMaxLength = 65536
+    static let helloMaxDepth = 16
+
+    /// 握手内容交给 JSONSerialization 之前的预检：长度不超过 helloMaxLength，
+    /// 字符串之外 [ 和 { 的嵌套不超过 helloMaxDepth 层。
+    /// 这样拒绝超深嵌套不依赖系统解析器的行为（老系统上递归解析可能爆栈）。
+    static func helloShapeOK(_ p: Data) -> Bool {
+        if p.count > helloMaxLength { return false }
+        var depth = 0, inString = false, escaped = false
+        for b in p {
+            if inString {
+                if escaped { escaped = false }
+                else if b == 0x5C { escaped = true }       // 反斜杠：下一个字节不算引号
+                else if b == 0x22 { inString = false }     // "
+            } else if b == 0x22 {
+                inString = true
+            } else if b == 0x5B || b == 0x7B {             // [ {
+                depth += 1
+                if depth > helloMaxDepth { return false }
+            } else if b == 0x5D || b == 0x7D {             // ] }
+                depth -= 1
+            }
+        }
+        return true
     }
     static func parseCursor(_ p: Data) -> CursorMsg? {
         var r = ByteReader(p)

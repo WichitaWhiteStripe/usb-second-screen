@@ -40,18 +40,24 @@ struct PacingStats {
     private static func r2(_ v: Double) -> Double { return (v * 100).rounded() / 100 }
 
     /// 取走这一秒的统计（规格 9.6 的字段名）并清零；连续无新帧的计数和上一帧到达时刻不清。
+    /// 这一秒没有样本时不输出 arrive_ms_* / cursor_ms_* 这几个键（写 0 会被当成真实数值）。
     mutating func take() -> [String: Any] {
-        let out: [String: Any] = [
+        var out: [String: Any] = [
             "ticks0": ticks0, "ticks1": ticks1, "ticks2p": ticks2p, "gap_max": gapMax,
-            "arrive_ms_p50": PacingStats.r2(PacingStats.percentile(arrivals, 50)),
-            "arrive_ms_p95": PacingStats.r2(PacingStats.percentile(arrivals, 95)),
-            "arrive_ms_max": PacingStats.r2(arrivals.max() ?? 0),
             "inflight_max": inflightMax,
-            "cursor_ms_p50": PacingStats.r2(PacingStats.percentile(cursor, 50)),
-            "cursor_ms_p95": PacingStats.r2(PacingStats.percentile(cursor, 95)),
-            "cursor_ms_max": PacingStats.r2(cursor.max() ?? 0),
         ]
-        ticks0 = 0; ticks1 = 0; ticks2p = 0; gapMax = gap; inflightMax = 0
+        if let m = arrivals.max() {
+            out["arrive_ms_p50"] = PacingStats.r2(PacingStats.percentile(arrivals, 50))
+            out["arrive_ms_p95"] = PacingStats.r2(PacingStats.percentile(arrivals, 95))
+            out["arrive_ms_max"] = PacingStats.r2(m)
+        }
+        if let m = cursor.max() {
+            out["cursor_ms_p50"] = PacingStats.r2(PacingStats.percentile(cursor, 50))
+            out["cursor_ms_p95"] = PacingStats.r2(PacingStats.percentile(cursor, 95))
+            out["cursor_ms_max"] = PacingStats.r2(m)
+        }
+        // gapMax 清零；跨秒还在继续的空档由下一次 tick 里的 max(gapMax, gap) 带上
+        ticks0 = 0; ticks1 = 0; ticks2p = 0; gapMax = 0; inflightMax = 0
         arrivals.removeAll(); cursor.removeAll()
         return out
     }

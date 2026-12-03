@@ -10,12 +10,13 @@ struct ClockSync {
     init(keep: Int = 10) { self.keep = keep }
 
     /// tSend：本端发请求的时刻；tRxRemote：对方收到请求的时刻（对方时钟）；now：本端收到应答的时刻。
-    /// 返回这次往返的微秒数；往返为负（时刻对不上）返回 nil，不计入样本。
+    /// 返回这次往返的微秒数；往返为负（时刻对不上）或时刻超出 Int64（线上来的坏值）返回 nil，不计入样本。
     @discardableResult
     mutating func onPong(tSend: UInt64, tRxRemote: UInt64, now: UInt64) -> Int64? {
-        let rtt = Int64(now) - Int64(tSend)
+        guard let s = Int64(exactly: tSend), let r = Int64(exactly: tRxRemote), let n = Int64(exactly: now) else { return nil }
+        let rtt = n - s
         if rtt < 0 { return nil }
-        samples.append((rtt, Int64(tRxRemote) - (Int64(tSend) + rtt / 2)))
+        samples.append((rtt, r - (s + rtt / 2)))
         if samples.count > keep { samples.removeFirst() }
         return rtt
     }

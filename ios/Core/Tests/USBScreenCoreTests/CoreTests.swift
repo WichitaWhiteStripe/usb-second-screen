@@ -183,7 +183,13 @@ final class VectorTests: XCTestCase {
             switch decoder {
             case "ack": rejected = Wire.parseAck(p) == nil
             case "cursor": rejected = Wire.parseCursor(p) == nil
-            case "hello": rejected = Wire.parseHello(p) == nil
+            case "hello":
+                rejected = Wire.parseHello(p) == nil
+                if name == "hello_deep_nesting" {
+                    // 必须是预检里的深度检查拒的，不靠系统 JSON 解析器
+                    XCTAssertLessThanOrEqual(p.count, Wire.helloMaxLength, name)
+                    XCTAssertFalse(Wire.helloShapeOK(p), name)
+                }
             case "bye": rejected = Wire.parseBye(p) == nil
             case "measure": rejected = Wire.parseMeasure(p) == nil
             case "luma": rejected = Wire.parseLuma(p) == nil
@@ -217,6 +223,56 @@ final class VectorTests: XCTestCase {
         XCTAssertEqual(m.first, Msg.hello.rawValue)
         XCTAssertEqual(Wire.parseHello(m.dropFirst(Wire.headerSize))?["role"] as? String, "video")
         XCTAssertEqual(Wire.stats(["decode_fps": 60]).first, Msg.stats.rawValue)
+    }
+
+    /// NaN、无穷大不能写成 JSON；不崩，发出去的是 {}。
+    func testStatsAndHelloWithUnencodableValuesFallBackToEmptyObject() {
+        XCTAssertEqual(Wire.stats(["x": Double.nan]), Wire.message(.stats, Data("{}".utf8)))
+        XCTAssertEqual(Wire.hello(["x": Double.infinity]), Wire.message(.hello, Data("{}".utf8)))
+    }
+
+    func testHelloPrecheckLimitsDepthAndLength() {
+        let q = "\""       // 一个引号
+        let bs = "\\"      // 一个反斜杠
+        func arrays(_ n: Int) -> String { return String(repeating: "[", count: n) + String(repeating: "]", count: n) }
+
+        // 对象里套 15 层数组 = 16 层，通过；再多一层 = 17 层，被预检拒
+        let d16 = Data(("{" + q + "a" + q + ":" + arrays(15) + "}").utf8)
+        let d17 = Data(("{" + q + "a" + q + ":" + arrays(16) + "}").utf8)
+        XCTAssertTrue(Wire.helloShapeOK(d16))
+        XCTAssertNotNil(Wire.parseHello(d16))
+        XCTAssertFalse(Wire.helloShapeOK(d17))
+        XCTAssertNil(Wire.parseHello(d17))
+
+        // 字符串里的括号不算嵌套；转义的引号不会让扫描提前跑出字符串
+        let brackets = String(repeating: "[", count: 40)
+        // {"a":"[[[…","b":"x\"[[[…"}
+        let inString = Data(("{" + q + "a" + q + ":" + q + brackets + q + ","
+                             + q + "b" + q + ":" + q + "x" + bs + q + brackets + q + "}").utf8)
+        XCTAssertTrue(Wire.helloShapeOK(inString))
+        let h = Wire.parseHello(inString)
+        XCTAssertEqual(h?["a"] as? String, brackets)
+        XCTAssertEqual(h?["b"] as? String, "x" + q + brackets)
+
+        // 字符串以转义的反斜杠结尾（"\\"）时字符串到此结束，后面的括号照常计数
+        // {"c":"\\","d":[×16 ]×16} → 17 层，拒
+        let after = Data(("{" + q + "c" + q + ":" + q + bs + bs + q + "," + q + "d" + q + ":" + arrays(16) + "}").utf8)
+        XCTAssertFalse(Wire.helloShapeOK(after))
+        // 同样的开头配 15 层数组 → 16 层，通过，且反斜杠解对
+        let afterOK = Data(("{" + q + "c" + q + ":" + q + bs + bs + q + "," + q + "d" + q + ":" + arrays(15) + "}").utf8)
+        XCTAssertEqual(Wire.parseHello(afterOK)?["c"] as? String, bs)
+
+        // 长度：正好 65536 字节通过，多 1 字节拒绝
+        func padded(_ total: Int) -> Data {   // {"a":"xxx…"}，外壳 8 字节
+            return Data(("{" + q + "a" + q + ":" + q + String(repeating: "x", count: total - 8) + q + "}").utf8)
+        }
+        XCTAssertEqual(padded(Wire.helloMaxLength).count, Wire.helloMaxLength)
+        XCTAssertNotNil(Wire.parseHello(padded(Wire.helloMaxLength)))
+        XCTAssertFalse(Wire.helloShapeOK(padded(Wire.helloMaxLength + 1)))
+        XCTAssertNil(Wire.parseHello(padded(Wire.helloMaxLength + 1)))
+
+        // 样例里的合法 hello 都过预检
+        for name in ["hello", "hello_ipad", "hello_video"] { XCTAssertTrue(Wire.helloShapeOK(payload(name)), name) }
     }
 
     func testEpochOrderingWithWraparound() {
@@ -258,6 +314,19 @@ final class ClockSyncTests: XCTestCase {
         XCTAssertEqual(c.offsetUs, 200_000)
     }
 
+    /// 线上来的时刻 ≥ 2^63 时不能崩，也不计样本。
+    func testTimestampsBeyondInt64AreIgnored() {
+        var c = ClockSync()
+        XCTAssertNil(c.onPong(tSend: 1000, tRxRemote: UInt64.max, now: 2000))
+        XCTAssertNil(c.onPong(tSend: 1000, tRxRemote: 1 << 63, now: 2000))
+        XCTAssertNil(c.onPong(tSend: UInt64.max, tRxRemote: 1500, now: 2000))
+        XCTAssertNil(c.onPong(tSend: 1000, tRxRemote: 1500, now: UInt64.max))
+        XCTAssertNil(c.offsetUs)
+        // 2^63 − 1 还在范围内，照常计入
+        XCTAssertEqual(c.onPong(tSend: 1000, tRxRemote: UInt64(Int64.max), now: 2000), 1000)
+        XCTAssertEqual(c.offsetUs, Int64.max - 1500)
+    }
+
     func testNegativeRoundTripIgnoredAndReset() {
         var c = ClockSync()
         XCTAssertNil(c.onPong(tSend: 5000, tRxRemote: 1, now: 4000))
@@ -287,6 +356,22 @@ final class PacingStatsTests: XCTestCase {
         XCTAssertEqual(s.take()["gap_max"] as? Int, 3)
     }
 
+    func testGapMaxDoesNotCarryIntoNextSecond() {
+        // 空档在 take 之前就结束了：下一秒不沿用旧值
+        var s = PacingStats()
+        s.tick(newFrames: 0); s.tick(newFrames: 0); s.tick(newFrames: 1)
+        XCTAssertEqual(s.take()["gap_max"] as? Int, 2)
+        s.tick(newFrames: 1)
+        XCTAssertEqual(s.take()["gap_max"] as? Int, 0)
+
+        // 空档延续到 take，但下一秒第一个周期就有新帧：下一秒也是 0
+        var u = PacingStats()
+        u.tick(newFrames: 0); u.tick(newFrames: 0)
+        XCTAssertEqual(u.take()["gap_max"] as? Int, 2)
+        u.tick(newFrames: 1)
+        XCTAssertEqual(u.take()["gap_max"] as? Int, 0)
+    }
+
     func testArrivalIntervalsCursorAndInflight() {
         var s = PacingStats()
         for t in [1.000, 1.016, 1.033, 1.083] { s.frameArrived(at: t) }
@@ -299,9 +384,22 @@ final class PacingStatsTests: XCTestCase {
         XCTAssertEqual(d["cursor_ms_p95"] as! Double, 30, accuracy: 0.01)
         XCTAssertEqual(d["cursor_ms_max"] as! Double, 30, accuracy: 0.01)
         XCTAssertEqual(d["inflight_max"] as? Int, 4)
+        // 这一秒没有样本：不输出 arrive_ms_* / cursor_ms_*，其余键照常
         let empty = s.take()
-        XCTAssertEqual(empty["arrive_ms_p95"] as! Double, 0, accuracy: 0.01)
+        XCTAssertEqual(Set(empty.keys), ["ticks0", "ticks1", "ticks2p", "gap_max", "inflight_max"])
         XCTAssertEqual(empty["inflight_max"] as? Int, 0)
+        // 两类样本各管各的：只有光标样本时只多出 cursor_ms_*
+        s.cursorDelay(ms: 5)
+        let cursorOnly = s.take()
+        XCTAssertEqual(Set(cursorOnly.keys),
+                       ["ticks0", "ticks1", "ticks2p", "gap_max", "inflight_max", "cursor_ms_p50", "cursor_ms_p95", "cursor_ms_max"])
+        XCTAssertEqual(cursorOnly["cursor_ms_max"] as? Double, 5)
+        // 只有到达间隔时只多出 arrive_ms_*（上一帧到达时刻跨秒延续，所以一帧就有一个间隔）
+        s.frameArrived(at: 1.183)
+        let arriveOnly = s.take()
+        XCTAssertEqual(Set(arriveOnly.keys),
+                       ["ticks0", "ticks1", "ticks2p", "gap_max", "inflight_max", "arrive_ms_p50", "arrive_ms_p95", "arrive_ms_max"])
+        XCTAssertEqual(arriveOnly["arrive_ms_max"] as! Double, 100, accuracy: 0.01)
     }
 
     func testPercentileNearestRank() {
