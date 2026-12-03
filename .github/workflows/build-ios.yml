@@ -25,13 +25,14 @@ jobs:
           cd ios
           xcodebuild -project USBSecondScreen.xcodeproj -scheme USBSecondScreen -configuration Release \
             -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
-            ARCHS=arm64 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+            ARCHS=arm64 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            USB_BUILD="$(git rev-parse --short HEAD)" build
       - name: Package IPA
         run: |
           cd ios && mkdir Payload
           cp -R build/Build/Products/Release-iphoneos/USBSecondScreen.app Payload/
           zip -qr USBSecondScreen.ipa Payload
-          plutil -p Payload/USBSecondScreen.app/Info.plist | grep -E 'MinimumOSVersion|CFBundleIdentifier'
+          plutil -p Payload/USBSecondScreen.app/Info.plist | grep -E 'MinimumOSVersion|CFBundleIdentifier|USBBuild'
       - uses: actions/upload-artifact@v4
         with:
           name: USBSecondScreen-ipa
