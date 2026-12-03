@@ -124,7 +124,7 @@ class Session:
                     changed, fps, epoch = self.fps.on_stats(inflight, thermal, time.monotonic()), self.fps.fps, self.epoch
                 if changed:
                     self.cut(REFRESH, f"iPad 发热状态 {thermal}，帧率降到 {fps}", epoch)
-                elif thermal >= FpsPolicy.THERMAL_SERIOUS and fps <= FpsPolicy.LOW and self._hot_note.ok(time.monotonic()):
+                elif thermal >= FpsPolicy.THERMAL_SERIOUS and self.fps.top <= FpsPolicy.LOW and self._hot_note.ok(time.monotonic()):
                     self.log(f"iPad 发热状态 {thermal}：已经是 {fps} 帧，不再降帧率")
 
     def on_measure_result(self, payload):

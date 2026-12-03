@@ -736,6 +736,17 @@ class ModeTest(Base):
         self.assertEqual(self.log_text().count("已经是 30 帧，不再降帧率"), 1)   # 提醒一次，一分钟内不重复
         self.assertIn("iPad 发热状态 2：已经是 30 帧", self.log_text())
 
+    def test_smooth_mode_does_not_claim_it_is_already_at_30_after_dropping_to_30(self):
+        self.start(size=(1600, 1200), fps_top=60)
+        ctl, _ = self.ipad.wait("control", 1)
+        self.ack_all(1)
+        ctl.sendall(p.encode(p.STATS, json.dumps({"inflight_max": 4, "thermal": 2}).encode()))
+        self.assertTrue(self.wait_log("帧率降到 30"))
+        ctl.sendall(p.encode(p.STATS, json.dumps({"inflight_max": 4, "thermal": 3}).encode()))
+        self.assertTrue(self.wait_log("'thermal': 3"))
+        time.sleep(0.3)
+        self.assertNotIn("不再降帧率", self.log_text())
+
 
 if __name__ == "__main__":
     unittest.main()

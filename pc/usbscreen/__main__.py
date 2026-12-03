@@ -57,6 +57,7 @@ def supervise(a, rect=None, probe=None, stop=None):
     enc_args = shlex.split(a.enc_args) if getattr(a, "enc_args", None) else None
     width, height = mode.width, mode.height
     switch = getattr(a, "switch", False)  # 只有真正要推画面的子命令才改显示模式
+    hint = ""  # 切不成时附在「重试」行后面：虚拟屏现在的分辨率和可行的办法
 
     out = None
     while out is None and not stop.is_set():
@@ -70,13 +71,25 @@ def supervise(a, rect=None, probe=None, stop=None):
                         stop.wait(DISPLAY_SETTLE_S)   # 等桌面重新排好再找屏
                 except RuntimeError as e:
                     log(f"{e}；本次启动不再尝试切分辨率，按现在的分辨率找屏，找不到每 {SCREEN_RETRY_S:g} 秒重试")
+                    try:
+                        cur = display.find_virtual()[1][:2]
+                    except Exception:
+                        cur = None
+                    other = next((x for x in video.MODES.values() if x.name != mode.name and (x.width, x.height) == cur), None)
+                    if other is not None:  # 虚拟屏正好是另一种模式的尺寸：保证 iPad 有画面，就按那种模式跑
+                        log(f"虚拟屏现在是 {cur[0]}x{cur[1]}，按 {other.name} 模式运行"
+                            f"（想用 {mode.name} 请在显示设置里把虚拟屏改成 {width}x{height}）")
+                        mode, width, height, rect = other, other.width, other.height, None
+                    elif cur is not None:
+                        hint = (f"（虚拟屏现在是 {cur[0]}x{cur[1]}，不是 {mode.name} 要的 {width}x{height}；"
+                                "可改用 --mode native/smooth --keep-display）")
             out = video.find_output(a.ffmpeg, width, height)
             if rect is None:
                 from . import cursor
                 rect = cursor.monitor_rect(width, height)
         except RuntimeError as e:
             out = None
-            log(f"{e}，每 {SCREEN_RETRY_S:g} 秒重试")
+            log(f"{e}，每 {SCREEN_RETRY_S:g} 秒重试{hint}")
             stop.wait(SCREEN_RETRY_S)
     if stop.is_set():
         return
@@ -241,7 +254,11 @@ def main(argv=None):
                 time.sleep(DISPLAY_SETTLE_S)
         except RuntimeError as e:
             log(f"{e}；本次启动不再尝试切分辨率")
-    rect = cursor.monitor_rect(mode.width, mode.height)
+    try:
+        rect = cursor.monitor_rect(mode.width, mode.height)
+    except RuntimeError as e:
+        log(str(e))
+        return 1
     if a.command == "measure":
         if a.arg not in ("timer", "chart", "latency"):
             ap.error("measure 后面要跟 timer、chart 或 latency")
@@ -257,6 +274,7 @@ def main(argv=None):
             global _sink
             _sink = []
             pr, stop = probe_mod.LatencyProbe(a.flips), threading.Event()
+            a.switch = False  # 上面已经切过了，supervise 线程不再切
             t = threading.Thread(target=supervise, args=(a, rect, pr, stop), daemon=True)
             t.start()
             measure_ui.run_flips(rect, pr.on_flip, lambda: pr.done or not t.is_alive(), clock.now_us)

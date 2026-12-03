@@ -44,6 +44,8 @@ class SuperviseTest(unittest.TestCase):
         self.calls, self.logs, self.stop = [], [], threading.Event()
         self.script, self.delays, self.recv_ended, self.session_msgs = [], [], [], []
         self.a = argparse.Namespace(ffmpeg="ffmpeg.exe", dump_dir=None, record=False)
+        self.scale_note = lambda mode, rect: ""   # 不碰真实的 display.scale_percent；要测它的用例换成 m._scale_note 本身
+        self.real_scale_note = m._scale_note
         env = mock.patch.dict(os.environ)
         env.start()
         self.addCleanup(env.stop)
@@ -92,7 +94,8 @@ class SuperviseTest(unittest.TestCase):
                     mock.patch.object(video, "find_output", **(find or {"return_value": 1})), \
                     mock.patch.object(backpressure, "retry_delay",
                                       self.recording_delay if fast else backpressure.retry_delay), \
-                    mock.patch.object(m, "log", self.logs.append):
+                    mock.patch.object(m, "log", self.logs.append), \
+                    mock.patch.object(m, "_scale_note", self.scale_note):
                 t = threading.Thread(target=m.supervise, args=(self.a, rect, probe, self.stop))
                 t.start()
                 t.join(8)
@@ -281,6 +284,23 @@ class SuperviseTest(unittest.TestCase):
         self.assertEqual(order[:3], [("ensure", 2048, 1536), ("find", 2048, 1536), ("rect", 2048, 1536)])
         self.assertEqual(self.calls[0][3], (1920, 0, 3968, 1536))   # 切了分辨率，传进来的旧矩形不再用
 
+    @staticmethod
+    def fake_display(ensure, current=(1600, 1200, 60), scale=None):
+        return types.SimpleNamespace(ensure_mode=ensure, scale_percent=lambda rect: scale,
+                                     find_virtual=lambda: ("\\\\.\\DISPLAY9", current, set()))
+
+    def go_with_display(self, display, cursor=None, **kw):
+        mods = {"usbscreen.display": display}
+        if cursor is not None:
+            mods["usbscreen.cursor"] = cursor
+        with mock.patch.dict(sys.modules, mods), mock.patch.object(usbscreen, "display", display, create=True), \
+                mock.patch.object(m, "SCREEN_RETRY_S", 0.05), mock.patch.object(m, "DISPLAY_SETTLE_S", 0.01):
+            if cursor is not None:
+                with mock.patch.object(usbscreen, "cursor", cursor, create=True):
+                    self.go(**kw)
+            else:
+                self.go(**kw)
+
     def test_switch_is_attempted_once_per_start_even_if_it_fails(self):
         self.a.switch = True
         attempts = []
@@ -289,21 +309,55 @@ class SuperviseTest(unittest.TestCase):
             attempts.append((w, h))
             raise RuntimeError("把虚拟屏切到 1600x1200 失败：试切时 ChangeDisplaySettingsEx 返回 -2。……加 --keep-display 启动")
 
-        display = types.SimpleNamespace(ensure_mode=ensure, scale_percent=lambda rect: None)
-        with mock.patch.dict(sys.modules, {"usbscreen.display": display}), \
-                mock.patch.object(usbscreen, "display", display, create=True), \
-                mock.patch.object(m, "SCREEN_RETRY_S", 0.05):
-            self.go()
-        self.assertEqual(attempts, [(1600, 1200)])                  # 只主动切一次；之后的重试只找屏
-        self.assertEqual(sum("重试" in l and "--keep-display" in l for l in self.logs), 1)
+        # 第一次找屏找不到、要进 10 秒重试：重试那一轮不许再切
+        self.go_with_display(self.fake_display(ensure, current=(1280, 720, 60)),
+                             find={"side_effect": [RuntimeError("找不到 1600x1200 的虚拟屏"), 1]})
+        self.assertEqual(attempts, [(1600, 1200)])
+        retry = [l for l in self.logs if l.startswith("找不到 1600x1200 的虚拟屏") and "秒重试" in l]
+        self.assertEqual(len(retry), 1, self.logs)
         self.assertTrue(any("本次启动不再尝试切分辨率" in l for l in self.logs), self.logs)
-        self.assertEqual(len(self.calls), 1)                        # 屏本来就在，第二轮找到了，会话照常开始
+        self.assertEqual(len(self.calls), 1)
+
+    def test_failed_switch_and_no_matching_mode_puts_current_size_and_hint_in_retry_line(self):
+        self.a.switch = True
+
+        def ensure(w, h, log):
+            raise RuntimeError("切失败")
+
+        self.go_with_display(self.fake_display(ensure, current=(1280, 720, 60)),
+                             find={"side_effect": [RuntimeError("找不到 1600x1200 的虚拟屏"), 1]})
+        retry = next(l for l in self.logs if l.startswith("找不到 1600x1200 的虚拟屏"))
+        self.assertIn("虚拟屏现在是 1280x720", retry)
+        self.assertIn("--mode native/smooth --keep-display", retry)
+
+    def test_refused_switch_runs_in_the_other_mode_when_display_already_matches_it(self):
+        cursor = types.SimpleNamespace(monitor_rect=lambda w, h: (1920, 0, 1920 + w, h))
+        for want_mode, cur, other, size, fps in (("smooth", (2048, 1536, 60), "native", (2048, 1536), 30),
+                                                 ("native", (1600, 1200, 60), "smooth", (1600, 1200), 60)):
+            self.setUp()
+            self.a.mode, self.a.switch = want_mode, True
+            found = []
+
+            def ensure(w, h, log):
+                raise RuntimeError("虚拟屏是唯一一块屏，自动切分辨率可能让你看不到任何画面，已跳过")
+
+            self.go_with_display(self.fake_display(ensure, current=cur), cursor,
+                                 find={"side_effect": lambda f, w, h: found.append((w, h)) or 1})
+            _, kw, _, rect = self.calls[0]
+            self.assertEqual((kw["size"], kw["fps_top"]), (size, fps))
+            self.assertEqual(found, [size])
+            self.assertEqual(rect, (1920, 0, 1920 + size[0], size[1]))
+            want_w = video.MODES[want_mode]
+            self.assertTrue(any(f"虚拟屏现在是 {size[0]}x{size[1]}，按 {other} 模式运行（想用 {want_mode} 请在显示设置里把虚拟屏改成 "
+                                f"{want_w.width}x{want_w.height}" in l for l in self.logs), self.logs)
+            self.assertTrue(any(l.startswith(f"模式 {other}：") for l in self.logs), self.logs)
 
     def test_scale_is_logged_with_a_hint_when_it_differs_from_the_mode(self):
         self.a.mode = "native"
         for scale, want in ((200, "色彩 (0, 0)，缩放 200%"),
                             (150, "缩放 150%（native 模式建议 200%，在「设置 → 系统 → 屏幕」里改）")):
             self.setUp()
+            self.scale_note = self.real_scale_note
             self.a.mode = "native"
             display = types.SimpleNamespace(scale_percent=lambda rect, s=scale: s)
             with mock.patch.dict(sys.modules, {"usbscreen.display": display}), \
@@ -312,10 +366,60 @@ class SuperviseTest(unittest.TestCase):
             line = next(l for l in self.logs if l.startswith("模式 native"))
             self.assertTrue(line.endswith(want), line)
 
+    def test_smooth_scale_note(self):
+        for scale, want in ((150, "色彩 (0, 0)，缩放 150%"),
+                            (175, "缩放 175%（smooth 模式建议 150%，在「设置 → 系统 → 屏幕」里改）")):
+            self.setUp()
+            self.scale_note = self.real_scale_note
+            display = types.SimpleNamespace(scale_percent=lambda rect, s=scale: s)
+            with mock.patch.dict(sys.modules, {"usbscreen.display": display}), \
+                    mock.patch.object(usbscreen, "display", display, create=True):
+                self.go()
+            line = next(l for l in self.logs if l.startswith("模式 smooth"))
+            self.assertTrue(line.endswith(want), line)
+
     def test_without_switch_flag_display_module_is_not_touched(self):
         with mock.patch.dict(sys.modules, {"usbscreen.display": None}):   # 一导入就报错
             self.go()
         self.assertEqual(len(self.calls), 1)
+
+
+class MeasureLatencyMainTest(unittest.TestCase):
+    """measure latency 的入口：display/cursor/measure_ui 全用假的，不切屏、不开窗口。"""
+
+    def run_main(self, ensure, monitor_rect, supervise=None):
+        logs = []
+        display = types.SimpleNamespace(ensure_mode=ensure, scale_percent=lambda rect: None)
+        cursor = types.SimpleNamespace(monitor_rect=monitor_rect, primary_size=lambda: (1920, 1080))
+        ui = types.SimpleNamespace(run_flips=lambda *a, **k: None)
+        mods = {"usbscreen.display": display, "usbscreen.cursor": cursor, "usbscreen.measure_ui": ui}
+        with mock.patch.dict(sys.modules, mods), mock.patch.object(usbscreen, "display", display, create=True), \
+                mock.patch.object(usbscreen, "cursor", cursor, create=True), \
+                mock.patch.object(usbscreen, "measure_ui", ui, create=True), \
+                mock.patch.object(m, "reconfigure_output"), mock.patch.object(m, "log", logs.append), \
+                mock.patch.object(m, "DISPLAY_SETTLE_S", 0), \
+                mock.patch.object(m, "supervise", supervise or (lambda *a, **k: None)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            return m.main(["measure", "latency"]), logs
+
+    def test_supervise_thread_does_not_switch_a_second_time(self):
+        seen = []
+        ensure_calls = []
+        rc, _ = self.run_main(lambda w, h, log: ensure_calls.append((w, h)) or True, lambda w, h: (0, 0, w, h),
+                              supervise=lambda a, *r, **k: seen.append(a.switch))
+        self.assertEqual(len(ensure_calls), 1)
+        self.assertEqual(seen, [False])
+
+    def test_no_screen_after_failed_switch_logs_and_returns_nonzero(self):
+        def ensure(w, h, log):
+            raise RuntimeError("虚拟屏是唯一一块屏")
+
+        def no_rect(w, h):
+            raise RuntimeError("找不到 1600x1200 的虚拟屏")
+
+        rc, logs = self.run_main(ensure, no_rect)
+        self.assertNotEqual(rc, 0)
+        self.assertTrue(any("找不到 1600x1200 的虚拟屏" in l for l in logs), logs)
 
 
 class LogFormatTest(unittest.TestCase):
