@@ -267,3 +267,42 @@ class VideoSource:
                 f.close()
             except (ValueError, OSError):
                 pass
+
+
+class FileSource:
+    """回放预先编码好的 Annex-B 文件：按 fps 的节奏一帧一帧交出，到头从头再来（解码余量实验用）。
+
+    接口和 VideoSource 一样（frames / close / returncode / stderr_tail）。文件整个读进内存，别给太大的（30 秒约 60 MB）。
+    文件的第一帧必须带参数集和完整帧（编码时加 -bsf:v dump_extra）；每圈开头都是这个完整帧。
+    loop=False 时放完一遍就结束，returncode 为 0。
+    """
+
+    def __init__(self, path, fps, loop=True):
+        with open(path, "rb") as f:
+            data = f.read()
+        splitter = AccessUnitSplitter()
+        self._frames = list(splitter.feed(data)) + list(splitter.flush())
+        if not self._frames:
+            raise ValueError(f"{path} 里没有切出任何一帧")
+        self.fps, self.loop = fps, loop
+        self.returncode = None
+        self._stop = threading.Event()
+
+    def frames(self):
+        t0, n = time.monotonic(), 0
+        while True:
+            for au in self._frames:
+                wait = t0 + n / self.fps - time.monotonic()
+                if (wait > 0 and self._stop.wait(wait)) or self._stop.is_set():
+                    return
+                yield au
+                n += 1
+            if not self.loop:
+                self.returncode = 0
+                return
+
+    def stderr_tail(self):
+        return ""
+
+    def close(self):
+        self._stop.set()

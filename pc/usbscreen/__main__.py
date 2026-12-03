@@ -42,10 +42,15 @@ def _scale_note(mode, rect):
     return f"，缩放 {scale}%（{mode.name} 模式建议 {mode.scale}%，在「设置 → 系统 → 屏幕」里改）"
 
 
-def supervise(a, rect=None, probe=None, stop=None):
+def _no_hook(rect, on_move, stop, on_delay=None, on_cb_us=None):
+    stop.wait()  # 回放实验不发光标
+
+
+def supervise(a, rect=None, probe=None, stop=None, replay=None):
     """一直跑：等设备 → 连 → 跑会话 → 断了按退避间隔再连。probe 做完或 stop 置位后返回。
 
     rect 不给就在找屏循环里自己取（找不到虚拟屏每 SCREEN_RETRY_S 秒重试）。
+    replay=(文件路径, 宽, 高, 帧率) 时不截屏：按这个帧率回放文件，不找虚拟屏、不切分辨率、不发光标、帧率不自动降。
     stop 置位后循环 1 秒内退出：停掉并等 DeviceWatcher，并关掉在用的连接让正在跑的会话结束；
     会话进行中设备被拔掉（watcher 报的设备号变了）也关连接，会话随之结束。
     """
@@ -60,6 +65,12 @@ def supervise(a, rect=None, probe=None, stop=None):
     hint = ""  # 切不成时附在「重试」行后面：虚拟屏现在的分辨率和可行的办法
 
     out = None
+    if replay is not None:
+        path, width, height, fps = replay
+        out, rect = "回放", (0, 0, width, height)
+        extra = {"fps_top": fps, "adaptive_fps": False, "hook": _no_hook, "current_pos": lambda r: None,
+                 "source_factory": lambda f: video.FileSource(path, f)}
+        log(f"回放 {path}：{width}x{height}，{fps} 帧")
     while out is None and not stop.is_set():
         try:
             if switch:
@@ -93,9 +104,14 @@ def supervise(a, rect=None, probe=None, stop=None):
             stop.wait(SCREEN_RETRY_S)
     if stop.is_set():
         return
-    log(f"虚拟屏 ddagrab output_idx={out}，桌面矩形 {rect}")
-    log(f"模式 {mode.name}：{width}x{height}，{mode.fps} 帧，截屏路径 {capture}，"
-        f"编码参数 {' '.join(enc_args) if enc_args else '默认'}，色彩 {video.path_color(capture)}{_scale_note(mode, rect)}")
+    if replay is None:
+        log(f"虚拟屏 ddagrab output_idx={out}，桌面矩形 {rect}")
+        log(f"模式 {mode.name}：{width}x{height}，{mode.fps} 帧，截屏路径 {capture}，"
+            f"编码参数 {' '.join(enc_args) if enc_args else '默认'}，色彩 {video.path_color(capture)}{_scale_note(mode, rect)}")
+        video_cmd = lambda fps: video.ffmpeg_cmd(a.ffmpeg, out, fps=fps, capture=capture, enc_args=enc_args)
+        extra = {"fps_top": mode.fps, "color": video.path_color(capture)}  # 回退可能改了 mode，循环之后再取
+    else:
+        video_cmd = lambda fps: fps  # 回放：「命令」就是帧率，交给 FileSource
     tap = video.StreamTap(a.dump_dir, record=a.record)
     watcher = usbmux.DeviceWatcher()
     watcher.start()
@@ -158,10 +174,8 @@ def supervise(a, rect=None, probe=None, stop=None):
             cur["dev"] = dev
             try:
                 result = session.run_session(lambda: open_conn(dev),
-                                             lambda fps: video.ffmpeg_cmd(a.ffmpeg, out, fps=fps, capture=capture,
-                                                                          enc_args=enc_args),
-                                             rect, session_log, size=(width, height), build=build, tap=tap,
-                                             probe=probe, fps_top=mode.fps, color=video.path_color(capture))
+                                             video_cmd, rect, session_log, size=(width, height), build=build,
+                                             tap=tap, probe=probe, **extra)
             except (ConnectionError, OSError) as e:
                 if stop.is_set():
                     break
@@ -212,6 +226,32 @@ def probe_screens(a, mode, cursor, display):
         log(f"{e}（虚拟屏现在不是 {mode.name} 模式的分辨率；换 --mode 再看，或让 run 去切）")
 
 
+def parse_size(text):
+    """"2048x1536" → (2048, 1536)；格式不对返回 None。"""
+    w, _, h = text.lower().partition("x")
+    return (int(w), int(h)) if w.isdigit() and h.isdigit() and int(w) > 0 and int(h) > 0 else None
+
+
+def replay(a, ap):
+    """measure replay：把一个 .h264 文件按给定帧率推给 iPad，放 --minutes 分钟，最后打印汇总。不截屏，哪个平台都能跑。"""
+    from . import measure
+    size = parse_size(a.size)
+    if not a.file or size is None or not 1 <= a.fps <= 120:
+        ap.error("measure replay 要 --file <h264 文件>，--size 形如 2048x1536，--fps 在 1～120")
+    global _sink
+    _sink = []
+    stop = threading.Event()
+    t = threading.Thread(target=supervise, args=(a, None, None, stop, (a.file, size[0], size[1], a.fps)), daemon=True)
+    t.start()
+    try:
+        t.join(a.minutes * 60)
+    except KeyboardInterrupt:
+        pass
+    stop.set()
+    t.join(5)
+    print(measure.format_summary(measure.summarize_log(_sink)), flush=True)
+
+
 DEFAULT_MODE = "smooth"  # 使用者选定过渡方案后改这里（里程碑 2 任务 15）
 
 
@@ -220,7 +260,11 @@ def main(argv=None):
     reconfigure_output()
     ap = argparse.ArgumentParser(prog="usbscreen")
     ap.add_argument("command", choices=["run", "probe", "measure", "summarize"])
-    ap.add_argument("arg", nargs="?", help="measure 后跟 timer、chart 或 latency；summarize 后跟日志文件路径")
+    ap.add_argument("arg", nargs="?", help="measure 后跟 timer、chart、latency 或 replay；summarize 后跟日志文件路径")
+    ap.add_argument("--file", help="measure replay：要回放的 .h264 文件")
+    ap.add_argument("--size", default="2048x1536", help="measure replay：文件的分辨率，如 2048x1536")
+    ap.add_argument("--fps", type=int, default=30, help="measure replay：按多少帧每秒发")
+    ap.add_argument("--minutes", type=float, default=2, help="measure replay：放多久")
     ap.add_argument("--ffmpeg", default=r"bin\ffmpeg.exe")
     ap.add_argument("--mode", choices=["smooth", "native"], default=DEFAULT_MODE,
                     help="smooth：1600×1200 的 60 帧；native：iPad 原生 2048×1536 的 30 帧")
@@ -240,6 +284,8 @@ def main(argv=None):
             print(measure.format_summary(measure.summarize_log(f)))
         return
     a.switch = not a.keep_display
+    if a.command == "measure" and a.arg == "replay":
+        return replay(a, ap)
     if a.command == "run":
         supervise(a)  # 虚拟屏和桌面矩形在 supervise 里找，找不到每 10 秒重试
         return
@@ -261,7 +307,7 @@ def main(argv=None):
         return 1
     if a.command == "measure":
         if a.arg not in ("timer", "chart", "latency"):
-            ap.error("measure 后面要跟 timer、chart 或 latency")
+            ap.error("measure 后面要跟 timer、chart、latency 或 replay")
         from . import measure_ui
         if a.arg == "timer":
             measure_ui.run_timer(rect, cursor.primary_size())
