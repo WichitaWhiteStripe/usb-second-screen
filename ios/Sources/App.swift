@@ -277,6 +277,7 @@ final class ViewController: UIViewController, ServerDelegate {
         fields["queue_avg"] = (q.queueAvg * 100).rounded() / 100         // 这一秒各周期取帧前排着几帧，平均
         fields["display"] = display.label                                // 实际生效的显示方式和排队深度，如 "layer/2"
         fields["pong_us_max"] = server.takePongUsMax()                   // 这一秒发一条心跳应答最长花了多久（微秒）
+        if let e = Presenters.takeError() { fields["display_error"] = e } // 请求的显示方式造不出来或画不出来：原因让电脑端看到
         fields["last_error"] = s.lastError
         fields["thermal"] = ProcessInfo.processInfo.thermalState.rawValue  // 0 正常、1 偏热、2 严重、3 危急
         if !s.vtMatrix.isEmpty { fields["vt_matrix"] = s.vtMatrix }      // 解码器自己标的色彩矩阵，核对颜色用

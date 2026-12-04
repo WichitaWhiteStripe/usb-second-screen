@@ -110,8 +110,10 @@ final class VideoDecoder {
         }
         if st == noErr, let f = fmt {
             let pixelFormat = full ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            // Metal 兼容：自己画的那条显示路径要把这块画面零拷贝成纹理，不声明的话建纹理可能失败
             let attrs: [CFString: Any] = [kCVPixelBufferPixelFormatTypeKey: pixelFormat,
-                                          kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any]]
+                                          kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any],
+                                          kCVPixelBufferMetalCompatibilityKey: true]
             var s: VTDecompressionSession?
             st = VTDecompressionSessionCreate(allocator: kCFAllocatorDefault, formatDescription: f, decoderSpecification: nil,
                                               imageBufferAttributes: attrs as CFDictionary, outputCallback: nil, decompressionSessionOut: &s)
