@@ -143,10 +143,18 @@ class SummarizeM1Test(unittest.TestCase):
         self.assertIn("等待显示的帧数 最大: 2", text)
         self.assertIn("排队超深丢掉的帧数: 4", text)
 
+    def test_queue_avg_is_median_of_seconds(self):
+        lines = [f"10:00:0{i}.000 iPad {{'ticks1': 60, 'queue_max': 2, 'late_drop': 0, 'queue_avg': {v}}}"
+                 for i, v in enumerate([1.02, 1.9, 1.05], 1)]
+        s = measure.summarize_log(lines)
+        self.assertEqual(s["queue_avg_median"], 1.05)
+        self.assertIn("排队深度均值（各秒中位）: 1.05", measure.format_summary(s))
+
     def test_old_log_without_display_queue_fields_gives_none(self):
         s = measure.summarize_log(M1_LOG.splitlines())
         self.assertIsNone(s["queue_max"])
         self.assertIsNone(s["late_drop"])
+        self.assertIsNone(s["queue_avg_median"])
         self.assertIn("排队超深丢掉的帧数: None", measure.format_summary(s))
 
     def test_stall_second_counts_gap_of_exactly_three(self):

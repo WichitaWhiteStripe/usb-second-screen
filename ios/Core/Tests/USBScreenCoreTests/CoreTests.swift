@@ -401,7 +401,7 @@ final class ClockSyncTests: XCTestCase {
 final class FramePacerTests: XCTestCase {
     func testEmptyQueueGivesNil() {
         var p = FramePacer<Int>()
-        XCTAssertNil(p.pop())
+        XCTAssertNil(p.pop().frame)
         XCTAssertEqual(p.depth, 0)
     }
 
@@ -409,10 +409,10 @@ final class FramePacerTests: XCTestCase {
         var p = FramePacer<Int>()
         XCTAssertNil(p.push(1)); XCTAssertNil(p.push(2))
         XCTAssertEqual(p.depth, 2)
-        XCTAssertEqual(p.pop(), 1)   // 一个周期只出一帧，另一帧留到下个周期
+        XCTAssertEqual(p.pop().frame, 1)   // 一个周期只出一帧，另一帧留到下个周期
         XCTAssertEqual(p.depth, 1)
-        XCTAssertEqual(p.pop(), 2)
-        XCTAssertNil(p.pop())
+        XCTAssertEqual(p.pop().frame, 2)
+        XCTAssertNil(p.pop().frame)
     }
 
     func testOverDepthDropsOldest() {
@@ -421,8 +421,8 @@ final class FramePacerTests: XCTestCase {
         XCTAssertEqual(p.push(3), 1)
         XCTAssertEqual(p.push(4), 2)
         XCTAssertEqual(p.depth, 2)
-        XCTAssertEqual(p.pop(), 3)
-        XCTAssertEqual(p.pop(), 4)
+        XCTAssertEqual(p.pop().frame, 3)
+        XCTAssertEqual(p.pop().frame, 4)
         let s = p.takeStats()
         XCTAssertEqual(s.queueMax, 2)
         XCTAssertEqual(s.lateDrop, 2)
@@ -433,7 +433,7 @@ final class FramePacerTests: XCTestCase {
         _ = p.push(1); _ = p.push(2)
         XCTAssertEqual(p.clear(), [1, 2])
         XCTAssertEqual(p.depth, 0)
-        XCTAssertNil(p.pop())
+        XCTAssertNil(p.pop().frame)
         XCTAssertEqual(p.takeStats().lateDrop, 0)
     }
 
@@ -455,7 +455,81 @@ final class FramePacerTests: XCTestCase {
         var p = FramePacer<Int>(capacity: 0)
         XCTAssertNil(p.push(1))
         XCTAssertEqual(p.push(2), 1)
-        XCTAssertEqual(p.pop(), 2)
+        XCTAssertEqual(p.pop().frame, 2)
+    }
+
+    /// 稳态：每个周期来一帧、队列里一直垫着一帧（取帧前深度 2）。
+    func testStandingDepthTwoIsTrimmedToOneAfterThirtyTicks() {
+        var p = FramePacer<Int>()
+        _ = p.push(0); _ = p.push(1)
+        var next = 2
+        for tick in 1...29 {
+            let r = p.pop()
+            XCTAssertEqual(r.frame, tick - 1)
+            XCTAssertNil(r.trimmed, "tick \(tick)")
+            XCTAssertNil(p.push(next)); next += 1
+        }
+        XCTAssertEqual(p.depth, 2)
+        let r = p.pop()                  // 第 30 个周期：裁掉最旧的，显示它后面那帧
+        XCTAssertEqual(r.trimmed, 29)
+        XCTAssertEqual(r.frame, 30)
+        XCTAssertEqual(p.depth, 0)
+        XCTAssertEqual(p.takeStats().lateDrop, 1)
+        // 之后稳态深度是 1：每个周期照样出一帧，不再裁
+        for _ in 1...90 {
+            XCTAssertNil(p.push(next))
+            XCTAssertEqual(p.depth, 1)
+            let q = p.pop()
+            XCTAssertEqual(q.frame, next); XCTAssertNil(q.trimmed)
+            next += 1
+        }
+        let s = p.takeStats()
+        XCTAssertEqual(s.lateDrop, 0); XCTAssertEqual(s.queueMax, 1); XCTAssertEqual(s.queueAvg, 1)
+    }
+
+    /// 偶尔两帧一起到（下个周期又空一拍补回来）：深度到过 2，但不连续，不裁。
+    func testOccasionalBurstIsNotTrimmed() {
+        var p = FramePacer<Int>()
+        var next = 0, shown: [Int] = []
+        for tick in 0..<300 {
+            let burst = tick % 10 == 0                 // 这个周期到两帧
+            let empty = tick % 10 == 5                 // 这个周期一帧没到
+            for _ in 0..<(burst ? 2 : (empty ? 0 : 1)) { XCTAssertNil(p.push(next)); next += 1 }
+            let r = p.pop()
+            XCTAssertNil(r.trimmed, "tick \(tick)")
+            if let f = r.frame { shown.append(f) }
+        }
+        XCTAssertEqual(shown, Array(0..<300))          // 每帧都显示了，顺序不变
+        XCTAssertEqual(p.takeStats().lateDrop, 0)
+    }
+
+    func testDeepStreakRestartsAfterAShallowTickAndAfterClear() {
+        var p = FramePacer<Int>(capacity: 2, trimAfter: 3)
+        _ = p.push(0); _ = p.push(1)
+        XCTAssertNil(p.pop().trimmed); _ = p.push(2)   // 深 2
+        XCTAssertNil(p.pop().trimmed)                  // 深 2，没补帧
+        XCTAssertNil(p.pop().trimmed)                  // 深 1：重新数
+        _ = p.push(3); _ = p.push(4)
+        XCTAssertNil(p.pop().trimmed); _ = p.push(5)
+        XCTAssertNil(p.pop().trimmed); _ = p.push(6)
+        _ = p.clear()                                  // 清空也重新数
+        _ = p.push(7); _ = p.push(8)
+        XCTAssertNil(p.pop().trimmed); _ = p.push(9)
+        XCTAssertNil(p.pop().trimmed); _ = p.push(10)
+        let r = p.pop()                                // 连续第 3 个深 2 的周期
+        XCTAssertEqual(r.trimmed, 9); XCTAssertEqual(r.frame, 10)
+    }
+
+    func testQueueAvgIsMeanDepthBeforePop() {
+        var p = FramePacer<Int>()
+        XCTAssertEqual(p.takeStats().queueAvg, 0)      // 没取过帧
+        _ = p.pop()                                    // 0
+        _ = p.push(1); _ = p.pop()                     // 1
+        _ = p.push(2); _ = p.push(3); _ = p.pop()      // 2
+        _ = p.pop()                                    // 1
+        XCTAssertEqual(p.takeStats().queueAvg, 1)
+        _ = p.push(4); _ = p.push(5); _ = p.pop()
+        XCTAssertEqual(p.takeStats().queueAvg, 2)      // 每秒清零重算
     }
 }
 

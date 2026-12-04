@@ -186,7 +186,10 @@ final class ViewController: UIViewController, ServerDelegate {
         resendResumeIfStuck(now)
         // 按刷新节拍显示：这个周期取最旧的一帧交给图层，最多一帧。这一轮的首帧也从这里出（它会把 roundStarting 放下）
         var shown = 0
-        if let p = pacer.pop() { present(p); shown = 1 }
+        let next = pacer.pop()
+        // 队列长期多垫着一帧时裁掉的最旧那帧：没显示，回报 0，不参与亮度探测
+        if let old = next.trimmed { report(old.out, tPresent: 0, probe: false) }
+        if let p = next.frame { present(p); shown = 1 }
         if roundStarting {
             // 新会话或刚回到前台，首帧还没显示：等画面的这一段不是卡顿，不记节奏、不发统计；该要完整帧照要
             statsLock.lock(); pendingCursor.removeAll(); statsLock.unlock()
@@ -247,6 +250,7 @@ final class ViewController: UIViewController, ServerDelegate {
         fields["dropped"] = s.dropped + q.lateDrop                       // 排队超深丢掉的也算丢帧
         fields["queue_max"] = q.queueMax                                 // 这一秒等着显示的帧最多排了几帧
         fields["late_drop"] = q.lateDrop                                 // 这一秒因排队超深丢掉的帧数
+        fields["queue_avg"] = (q.queueAvg * 100).rounded() / 100         // 这一秒各周期取帧前排着几帧，平均
         fields["last_error"] = s.lastError
         fields["thermal"] = ProcessInfo.processInfo.thermalState.rawValue  // 0 正常、1 偏热、2 严重、3 危急
         if !s.vtMatrix.isEmpty { fields["vt_matrix"] = s.vtMatrix }      // 解码器自己标的色彩矩阵，核对颜色用

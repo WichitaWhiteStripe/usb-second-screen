@@ -107,6 +107,7 @@ def summarize_log(lines):
         # 按刷新节拍显示之后才有这两个键；旧日志里没有，给 None
         "queue_max": max(col("queue_max"), default=None),
         "late_drop": sum(col("late_drop")) if col("late_drop") else None,
+        "queue_avg_median": statistics.median(col("queue_avg")) if col("queue_avg") else None,
         "cursor_ms_p50_median": statistics.median(cur50) if cur50 else None,
         "cursor_ms_p95_median": statistics.median(cur95) if cur95 else None,
         "thermal_max": max(col("thermal"), default=None),
@@ -158,6 +159,7 @@ LABELS = [
     ("ticks2p", "有两帧以上新帧的刷新周期数"), ("gap_max", "连续没有新帧的最长周期数"),
     ("stall_seconds", "出现 ≥3 个周期没有新帧的秒数"), ("inflight_max", "在解码中的帧数 最大"),
     ("queue_max", "等待显示的帧数 最大"), ("late_drop", "排队超深丢掉的帧数"),
+    ("queue_avg_median", "排队深度均值（各秒中位）"),
     ("cursor_ms_p50_median", "光标带内延迟 ms 中位（各秒中位的中位）"),
     ("cursor_ms_p95_median", "光标带内延迟 ms 95%（各秒 95% 的中位）"), ("thermal_max", "发热状态 最大"),
 ]
