@@ -26,6 +26,10 @@ class CommandTest(unittest.TestCase):
                 self.assertIn("-rc", args)
                 self.assertTrue(set(args[0::2]) <= AMF_OPTIONS, set(args[0::2]) - AMF_OPTIONS)
 
+    def test_default_encoder_args_are_the_screened_high_25m_candidate(self):
+        # 实际截屏用的默认参数就是离线筛选、上机复测选出来的那一组（两处各写一份，video 不依赖 offline）
+        self.assertEqual(video.ENC_ARGS, offline.CANDIDATES["high_25m"] + offline._ALWAYS)
+
     def test_preanalysis_candidate_is_base_plus_an_explicit_switch(self):
         self.assertEqual(offline.CANDIDATES["base_preanalysis"], offline.CANDIDATES["base"] + ["-preanalysis", "1"])
 

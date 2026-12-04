@@ -319,7 +319,7 @@ def main(argv=None):
                     help="smooth：1600×1200 的 60 帧；native：iPad 原生 2048×1536 的 60 帧")
     ap.add_argument("--keep-display", action="store_true", help="不切换虚拟屏的分辨率、也不改它的缩放（分辨率不对就等着）")
     ap.add_argument("--capture", choices=sorted(video.CAPTURES), help="截屏到编码器的路径（实验用，默认见 video.CAPTURE）")
-    ap.add_argument("--enc-args", help='替换默认编码参数（实验用），例如 "-usage ultralowlatency -rc cbr -b:v 15M"')
+    ap.add_argument("--enc-args", help='替换默认编码参数（实验用），例如 "-usage ultralowlatency -rc cbr -b:v 15M -maxrate 20M"；默认见 video.ENC_ARGS')
     ap.add_argument("--scale", type=int, help="measure chart：虚拟屏的 Windows 缩放百分比（不写就读系统当前值）")
     ap.add_argument("--flips", type=int, default=200, help="measure latency：要配成多少次翻转")
     ap.add_argument("--dump-dir", default="decode-dumps", help="iPad 报解码错误时，出错前 2 秒的码流存到这里")

@@ -13,8 +13,9 @@ class FfmpegCmdTest(unittest.TestCase):
         self.assertNotIn("device_idx", joined)
         self.assertIn("-c:v h264_amf", joined)
         # 实机验收对比过 30M/2 秒关键帧：看不出更清楚，慢帧反而从 24 秒增到 71 秒，抖得更频繁，所以保持 15M/10 秒
-        self.assertIn("-b:v 15M", joined)
-        self.assertIn("-maxrate 20M", joined)
+        # （里程碑 1 的结论。里程碑 2 上机复测后改为 High 档 25M：翻转→提交显示中位从 113.6 ms 降到 89.4 ms，实验记录第 6 节）
+        self.assertIn("-usage ultralowlatency -profile:v high -rc cbr -b:v 25M -maxrate 30M "
+                      "-frame_skipping 0 -filler_data 0 -bf 0", joined)
         self.assertIn("-bf 0", joined)
         self.assertIn(f"-g {video.GOP}", joined)  # 第 2 步里程碑 1 起不发周期关键帧
         self.assertIn("-bsf:v h264_metadata=video_full_range_flag=0:colour_primaries=1:"
@@ -33,13 +34,16 @@ class ModeAndCaptureTest(unittest.TestCase):
         self.assertEqual(tuple(video.MODES["native"]), ("native", 2048, 1536, 60, 200))   # 原生也是 60 帧（实验记录第 4 节）
 
     def test_defaults_are_the_m2_choice(self):
-        self.assertEqual((video.CAPTURE, video.ENC_ARGS, video.path_color()), ("cpu709", None, (1, 0)))
+        self.assertEqual((video.CAPTURE, video.path_color()), ("cpu709", (1, 0)))
+        self.assertEqual(video.ENC_ARGS, ["-usage", "ultralowlatency", "-profile:v", "high", "-rc", "cbr", "-b:v", "25M",
+                                          "-maxrate", "30M", "-frame_skipping", "0", "-filler_data", "0"])
         self.assertEqual(video.ffmpeg_cmd("f", 1),
                          ["f", "-hide_banner", "-loglevel", "error", "-fflags", "nobuffer", "-f", "lavfi", "-i",
                           "ddagrab=output_idx=1:framerate=60:draw_mouse=0,hwdownload,format=bgra,"
                           "scale=out_color_matrix=bt709:out_range=limited:threads=4,format=nv12",
-                          "-c:v", "h264_amf", "-usage", "ultralowlatency", "-rc", "cbr", "-b:v", "15M",
-                          "-maxrate", "20M", "-bf", "0", "-g", str(video.GOP), "-bsf:v",
+                          "-c:v", "h264_amf", "-usage", "ultralowlatency", "-profile:v", "high", "-rc", "cbr",
+                          "-b:v", "25M", "-maxrate", "30M", "-frame_skipping", "0", "-filler_data", "0",
+                          "-bf", "0", "-g", str(video.GOP), "-bsf:v",
                           "h264_metadata=video_full_range_flag=0:colour_primaries=1:"
                           "transfer_characteristics=1:matrix_coefficients=1,dump_extra",
                           "-flush_packets", "1", "-f", "h264", "pipe:1"])
@@ -102,7 +106,10 @@ class ModeAndCaptureTest(unittest.TestCase):
 
     def test_encode_args_end_with_the_container_and_no_output(self):
         self.assertEqual(video.encode_args()[-2:], ["-f", "h264"])
-        self.assertEqual(video.encode_args(bitrate_m=10)[6:10], ["-b:v", "10M", "-maxrate", "15M"])
+        with mock.patch.object(video, "ENC_ARGS", None):   # 没有默认参数表时退回按 bitrate_m 拼的那一组（里程碑 1 的写法）
+            self.assertEqual(video.encode_args()[2:10], ["-usage", "ultralowlatency", "-rc", "cbr", "-b:v", "15M",
+                                                         "-maxrate", "20M"])
+            self.assertEqual(video.encode_args(bitrate_m=10)[6:10], ["-b:v", "10M", "-maxrate", "15M"])
 
     def test_unknown_capture_is_an_error(self):
         with self.assertRaises(KeyError):

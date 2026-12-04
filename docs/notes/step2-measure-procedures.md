@@ -36,6 +36,10 @@ python -m usbscreen run --mode native --ffmpeg ..\bin\ffmpeg.exe > ..\run-native
 
 新的默认值（`cpu709` 路径、码流带 BT.709 标记）要配构建号 `f0a03fe` 及以后的 iPad App（握手日志里有构建号）；iPad 上还是更早的 App 时加 `--capture cpu`。
 
+默认的编码参数两种模式共用：`-usage ultralowlatency -profile:v high -rc cbr -b:v 25M -maxrate 30M -frame_skipping 0 -filler_data 0`（High 档、固定码率 25 Mbps；日志里写「编码参数 默认」）。
+要换就加 `--enc-args "…"` 整组替换，例如里程碑 1 的那一组是 `--enc-args "-usage ultralowlatency -rc cbr -b:v 15M -maxrate 20M"`。
+不要用 `-rc qvbr`、`-rc hqcbr` 这两种码控：实测「翻转→编码输出」多出约 400 ms，不可用（`docs/notes/step2-m2-experiments.md` 第 6 节）。
+
 默认的截屏路径是 `cpu709`（在 CPU 上转成 BT.709 有限范围，码流带标记）。`--capture bgra` 更省 CPU，但放视频时掉帧，只在不放视频时用；`--capture cpu` 是里程碑 1 的写法（BT.601，不标）。
 
 ## 1. 标准场景（10 分钟，得到帧率、解码、每帧字节、发送耗时、钩子延迟）

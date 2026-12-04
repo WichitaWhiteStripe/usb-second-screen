@@ -49,7 +49,13 @@ CAPTURES = {
     "bgra": Capture("hwdownload,format=bgra", (1, 0), COLOR_TAG),
 }
 CAPTURE = "cpu709"    # 默认的截屏路径：放视频时出帧也稳在 60，颜色是标明的 BT.709（docs/notes/step2-m2-experiments.md 4.3、4.4）
-ENC_ARGS = None       # 默认的编码参数；None 表示下面 encode_args 里按 bitrate_m 拼的那一组（里程碑 2 没有换：实验里试的 8 Mbps、CAVLC 都没有帮助，同一文件第 1.1 节）
+# 默认的编码参数，两种模式共用：High 档 CBR 25 Mbps，即离线筛选里的 high_25m 加上不跳帧、不填充
+# （和 offline.CANDIDATES["high_25m"] + offline._ALWAYS 相同，有测试盯着）。
+# 上机复测原生 60 帧：翻转→提交显示中位 89.4 ms（15 Mbps 的 base 是 113.6 ms），停下 0.5 s 正文 PSNR 59.64 dB；
+# qvbr、hqcbr 码控会让编码输出多晚约 400 ms，不可用（docs/notes/step2-m2-experiments.md 第 6 节）。
+# 设成 None 时退回 encode_args 里按 bitrate_m 拼的那一组（里程碑 1 的 15 Mbps）
+ENC_ARGS = ["-usage", "ultralowlatency", "-profile:v", "high", "-rc", "cbr", "-b:v", "25M", "-maxrate", "30M",
+            "-frame_skipping", "0", "-filler_data", "0"]
 
 
 def path_color(capture=None):
@@ -69,7 +75,7 @@ def file_filter(capture):
 
 
 def encode_args(bitrate_m=15, enc_args=None, capture=None):
-    """编码器那一段的命令行参数（从 -c:v 到 -f h264，不含输出），截屏和离线筛选共用。色彩标记跟着截屏路径走。给了 enc_args 时整段替换码控参数（含 -usage），bitrate_m 不再生效。"""
+    """编码器那一段的命令行参数（从 -c:v 到 -f h264，不含输出），截屏和离线筛选共用。色彩标记跟着截屏路径走。给了 enc_args（或模块默认的 ENC_ARGS 不是 None，现在就是这样）时整段替换码控参数（含 -usage），bitrate_m 不再生效。"""
     enc_args = ENC_ARGS if enc_args is None else enc_args
     if enc_args is None:
         enc_args = ["-usage", "ultralowlatency", "-rc", "cbr", "-b:v", f"{bitrate_m}M", "-maxrate", f"{bitrate_m + 5}M"]
