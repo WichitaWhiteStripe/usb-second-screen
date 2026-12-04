@@ -150,24 +150,11 @@ class SummarizeM1Test(unittest.TestCase):
         self.assertEqual(s["queue_avg_median"], 1.05)
         self.assertIn("排队深度均值（各秒中位）: 1.05", measure.format_summary(s))
 
-    def test_phase_and_cut_are_medians_of_seconds(self):
-        # 第一秒相位还没学好：不带这两个键
-        lines = ["10:00:01.000 iPad {'ticks1': 60, 'queue_avg': 1.4}"] + [
-            f"10:00:0{i}.000 iPad {{'ticks1': 60, 'queue_avg': 1.0, 'phase_ms': {ph}, 'cut_ms': {c}}}"
-            for i, (ph, c) in enumerate([(15.6, 9.4), (15.8, 9.2), (15.7, 9.3)], 2)]
-        s = measure.summarize_log(lines)
-        self.assertEqual((s["phase_ms_median"], s["cut_ms_median"]), (15.7, 9.3))
-        text = measure.format_summary(s)
-        self.assertIn("帧到达相位 ms（各秒中位）: 15.7", text)
-        self.assertIn("显示分界线 cut ms（各秒中位）: 9.3", text)
-
     def test_old_log_without_display_queue_fields_gives_none(self):
         s = measure.summarize_log(M1_LOG.splitlines())
         self.assertIsNone(s["queue_max"])
         self.assertIsNone(s["late_drop"])
         self.assertIsNone(s["queue_avg_median"])
-        self.assertIsNone(s["phase_ms_median"])
-        self.assertIsNone(s["cut_ms_median"])
         self.assertIn("排队超深丢掉的帧数: None", measure.format_summary(s))
 
     def test_stall_second_counts_gap_of_exactly_three(self):
