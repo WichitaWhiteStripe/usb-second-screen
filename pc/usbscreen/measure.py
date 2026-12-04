@@ -104,6 +104,9 @@ def summarize_log(lines):
         "ticks0": sum(t0), "ticks2p": sum(t2),
         "gap_max": max(gap) if gap else None, "stall_seconds": sum(1 for v in gap if v >= 3),
         "inflight_max": max(col("inflight_max"), default=None),
+        # 按刷新节拍显示之后才有这两个键；旧日志里没有，给 None
+        "queue_max": max(col("queue_max"), default=None),
+        "late_drop": sum(col("late_drop")) if col("late_drop") else None,
         "cursor_ms_p50_median": statistics.median(cur50) if cur50 else None,
         "cursor_ms_p95_median": statistics.median(cur95) if cur95 else None,
         "thermal_max": max(col("thermal"), default=None),
@@ -154,6 +157,7 @@ LABELS = [
     ("two_tick_ratio", "每两个刷新周期恰好一帧的占比（30 帧模式看这项）"), ("ticks0", "没有新帧的刷新周期数"),
     ("ticks2p", "有两帧以上新帧的刷新周期数"), ("gap_max", "连续没有新帧的最长周期数"),
     ("stall_seconds", "出现 ≥3 个周期没有新帧的秒数"), ("inflight_max", "在解码中的帧数 最大"),
+    ("queue_max", "等待显示的帧数 最大"), ("late_drop", "排队超深丢掉的帧数"),
     ("cursor_ms_p50_median", "光标带内延迟 ms 中位（各秒中位的中位）"),
     ("cursor_ms_p95_median", "光标带内延迟 ms 95%（各秒 95% 的中位）"), ("thermal_max", "发热状态 最大"),
 ]

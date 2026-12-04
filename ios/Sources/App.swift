@@ -28,6 +28,16 @@ final class ViewController: UIViewController, ServerDelegate {
     private let sendQueue = DispatchQueue(label: "control.send")  // 所有发往电脑的消息都从这里发，主线程和解码线程不碰 socket
     private static let invalidSessionCode: Int32 = -12903        // kVTInvalidSessionErr
     private static let invalidSessionGrace = 0.15                // 秒；里程碑 1 实测解码器报错比「暂停」早约 7 ms
+    /// 按刷新节拍显示（规格 8.2）：解完的帧先排队，每个刷新周期显示最旧的一帧。
+    /// 关掉就是原来的「解完马上交给图层」，留着对比用
+    private static let pacedDisplay = true
+    private static let pacerDepth = 2                            // 排队超过这么多帧就丢最旧的：额外延迟约一帧
+
+    /// 解完、包好样本、等着显示的一帧
+    private struct Pending {
+        let out: VideoDecoder.Output
+        let sample: CMSampleBuffer
+    }
 
     // 以下只在主线程读写
     private var paused = false                // 不在前台（已发过「暂停」）
@@ -37,10 +47,11 @@ final class ViewController: UIViewController, ServerDelegate {
     private var lastStats = CACurrentMediaTime()
     private var videoSize = CGSize(width: 1600, height: 1200)
     private var lumaHigh: Bool?               // 亮度探测：上一帧在中点之上还是之下
+    private var pacer = FramePacer<Pending>(capacity: ViewController.pacerDepth)  // 等着显示的帧，每个刷新周期取一帧
 
     private let statsLock = NSLock()          // 保护下面三个（解码线程、网络线程和主线程都会碰）
     private var pacing = PacingStats()
-    private var newFrames = 0
+    private var newFrames = 0                 // 只在关掉按节拍显示时用：上个刷新周期以来新解出的帧数
     private var pendingCursor: [UInt64] = []  // 上个刷新周期以来画过的光标消息的钩子时刻
 
     private let activeLock = NSLock()         // 保护 activeSince（主线程写，握手的网络线程读）
@@ -138,6 +149,7 @@ final class ViewController: UIViewController, ServerDelegate {
             }
         }
         decoder.invalidate()
+        dropPending(ack: true)                 // 排着没显示的帧不显示了，照「没显示」回报
         videoLayer.flushAndRemoveImage()
         setAwaitingFrame(server.hasControl)
         resumeWaitSince = nil
@@ -154,6 +166,7 @@ final class ViewController: UIViewController, ServerDelegate {
         roundStarting = true                   // 到这一轮首帧显示之前不记节奏、不发统计
         resumeWaitSince = nil
         resetPacing()                          // 新的一轮统计：暂停的时长不算进帧间隔
+        _ = pacer.takeStats()                  // 排队统计归零（队列在暂停时已清空，暂停期间到的帧不排队）
         _ = decoder.takeStats()                // 暂停期间攒下的解码计数不要
         decoder.checkStall(active: false)      // 「多久没解出帧」从现在算起
         server.resetClock()                    // 对时从头来
@@ -171,6 +184,9 @@ final class ViewController: UIViewController, ServerDelegate {
             return
         }
         resendResumeIfStuck(now)
+        // 按刷新节拍显示：这个周期取最旧的一帧交给图层，最多一帧。这一轮的首帧也从这里出（它会把 roundStarting 放下）
+        var shown = 0
+        if let p = pacer.pop() { present(p); shown = 1 }
         if roundStarting {
             // 新会话或刚回到前台，首帧还没显示：等画面的这一段不是卡顿，不记节奏、不发统计；该要完整帧照要
             statsLock.lock(); pendingCursor.removeAll(); statsLock.unlock()
@@ -181,7 +197,8 @@ final class ViewController: UIViewController, ServerDelegate {
         // 这个周期的目标显示时刻（iPad 时钟，微秒）；不是有限数或超出范围时为 nil
         let target = Int64(exactly: (link.targetTimestamp * 1_000_000).rounded())
         statsLock.lock()
-        let n = newFrames; newFrames = 0
+        // 按节拍显示时记「这个周期换没换画面」（0 或 1）；关掉时 shown 恒为 0，记的是新解出的帧数
+        let n = newFrames + shown; newFrames = 0
         pacing.tick(newFrames: n)
         if let offset = offset, let target = target {
             // 光标图层已改，最早在这个周期的目标时刻显示出来；换算到电脑时钟后减去钩子时刻。
@@ -226,7 +243,10 @@ final class ViewController: UIViewController, ServerDelegate {
         fields["decode_errors"] = s.errors
         fields["decode_ms_avg"] = (s.avgMs * 100).rounded() / 100
         fields["decode_ms_max"] = (s.maxMs * 100).rounded() / 100
-        fields["dropped"] = s.dropped
+        let q = pacer.takeStats()
+        fields["dropped"] = s.dropped + q.lateDrop                       // 排队超深丢掉的也算丢帧
+        fields["queue_max"] = q.queueMax                                 // 这一秒等着显示的帧最多排了几帧
+        fields["late_drop"] = q.lateDrop                                 // 这一秒因排队超深丢掉的帧数
         fields["last_error"] = s.lastError
         fields["thermal"] = ProcessInfo.processInfo.thermalState.rawValue  // 0 正常、1 偏热、2 严重、3 危急
         if !s.vtMatrix.isEmpty { fields["vt_matrix"] = s.vtMatrix }      // 解码器自己标的色彩矩阵，核对颜色用
@@ -237,7 +257,7 @@ final class ViewController: UIViewController, ServerDelegate {
 
     private func decoded(_ out: VideoDecoder.Output) {
         statsLock.lock()
-        newFrames += 1
+        if !ViewController.pacedDisplay { newFrames += 1 }
         pacing.frameArrived(at: CACurrentMediaTime())
         statsLock.unlock()
         var fmt: CMVideoFormatDescription?
@@ -255,29 +275,52 @@ final class ViewController: UIViewController, ServerDelegate {
         }
         let ready = sample
         DispatchQueue.main.async {
-            var tPresent: UInt64 = 0  // 没显示的帧（暂停期间到的、包不成样本的）回报 0
-            if let sb = ready, !self.paused {
-                if self.videoLayer.status == .failed { self.videoLayer.flush() }
-                self.videoLayer.enqueue(sb)
-                tPresent = nowUs()
-                if self.awaitingFrame { self.setAwaitingFrame(false) }
-                if self.roundStarting {  // 这一轮的首帧：从现在起照常记节奏、发统计
-                    self.roundStarting = false
-                    self.lastStats = CACurrentMediaTime()
-                }
+            // 没显示的帧（暂停期间到的、包不成样本的）回报 0
+            guard let sb = ready, !self.paused else { self.report(out, tPresent: 0, probe: true); return }
+            let p = Pending(out: out, sample: sb)
+            if ViewController.pacedDisplay {
+                // 排队等下一个刷新周期；超深被挤掉的那帧没显示过，回报 0，也不参与亮度探测
+                if let old = self.pacer.push(p) { self.report(old.out, tPresent: 0, probe: false) }
+            } else {
+                self.present(p)
             }
-            var messages = [Wire.ack(epoch: out.epoch, seq: out.seq, tRecv: out.tRecv, tDecoded: out.tDecoded, tPresent: tPresent)]
-            if let luma = out.luma {
-                let high = luma >= 128
-                if let was = self.lumaHigh, was != high {  // 亮度跨过中点：这一帧就是含翻转的那帧
-                    messages.append(Wire.luma(epoch: out.epoch, seq: out.seq, luma: luma, tRecv: out.tRecv,
-                                              tDecoded: out.tDecoded, tPresent: tPresent))
-                }
-                self.lumaHigh = high
-            }
-            let toSend = messages
-            self.sendQueue.async { [server = self.server] in toSend.forEach { server.sendControl($0) } }
         }
+    }
+
+    // MARK: 显示与回报（主线程）
+
+    /// 把一帧交给图层（立即显示），并回报；提交显示的时刻取交给图层之后的现在。只在前台调用。
+    private func present(_ p: Pending) {
+        if videoLayer.status == .failed { videoLayer.flush() }
+        videoLayer.enqueue(p.sample)
+        let tPresent = nowUs()
+        if awaitingFrame { setAwaitingFrame(false) }
+        if roundStarting {  // 这一轮的首帧：从现在起照常记节奏、发统计
+            roundStarting = false
+            lastStats = CACurrentMediaTime()
+        }
+        report(p.out, tPresent: tPresent, probe: true)
+    }
+
+    /// 帧回报；tPresent 为 0 表示这帧没显示。probe 为 false 时不参与亮度探测（排队时被丢掉的帧）。
+    private func report(_ out: VideoDecoder.Output, tPresent: UInt64, probe: Bool) {
+        var messages = [Wire.ack(epoch: out.epoch, seq: out.seq, tRecv: out.tRecv, tDecoded: out.tDecoded, tPresent: tPresent)]
+        if probe, let luma = out.luma {
+            let high = luma >= 128
+            if let was = lumaHigh, was != high {  // 亮度跨过中点：这一帧就是含翻转的那帧
+                messages.append(Wire.luma(epoch: out.epoch, seq: out.seq, luma: luma, tRecv: out.tRecv,
+                                          tDecoded: out.tDecoded, tPresent: tPresent))
+            }
+            lumaHigh = high
+        }
+        let toSend = messages
+        sendQueue.async { [server] in toSend.forEach { server.sendControl($0) } }
+    }
+
+    /// 丢掉排着还没显示的帧。ack 为 true 时照「没显示」回报（电脑端按回报数未确认的帧）；
+    /// 控制会话换了或断了时不回报：旧会话的回报不能发到新会话上。
+    private func dropPending(ack: Bool) {
+        for p in pacer.clear() where ack { report(p.out, tPresent: 0, probe: false) }
     }
 
     // MARK: ServerDelegate（网络线程）
@@ -319,6 +362,8 @@ final class ViewController: UIViewController, ServerDelegate {
         resetPacing()
         DispatchQueue.main.async {
             self.lumaHigh = nil
+            self.dropPending(ack: false)           // 旧会话排着没显示的帧不要
+            _ = self.pacer.takeStats()
             self.videoLayer.flushAndRemoveImage()  // 被顶掉的旧会话留下的画面不留
             self.setAwaitingFrame(true)
             self.roundStarting = true              // 首帧显示前不记节奏、不发统计
@@ -334,6 +379,7 @@ final class ViewController: UIViewController, ServerDelegate {
         decoder.reset()  // 先等在解码中的帧都交完（它们的入队排在下面这次清屏之前），清掉的画面才不会被迟到的帧补回来
         decoder.probeLuma = false
         DispatchQueue.main.async {
+            self.dropPending(ack: false)           // 排着没显示的帧不要，否则下个刷新周期又把旧画面补回来
             self.videoLayer.flushAndRemoveImage()  // 断开时清掉旧画面
             self.dot.isHidden = true
             self.lumaHigh = nil
@@ -371,6 +417,7 @@ final class ViewController: UIViewController, ServerDelegate {
         decoder.configure(c)
         DispatchQueue.main.async {
             if c.width > 0, c.height > 0 { self.videoSize = CGSize(width: Int(c.width), height: Int(c.height)) }
+            self.dropPending(ack: true)            // 旧世代排着没显示的帧不显示了
             self.videoLayer.flushAndRemoveImage()  // 新世代：旧画面不可靠，等这一世代的完整帧
             self.setAwaitingFrame(true)
         }

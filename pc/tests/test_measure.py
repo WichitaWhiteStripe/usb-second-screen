@@ -132,6 +132,23 @@ class SummarizeM1Test(unittest.TestCase):
         self.assertEqual((s["cursor_ms_p50_median"], s["cursor_ms_p95_median"]), (10.0, 16.0))
         self.assertEqual(len(s["events"]), 5)
 
+    def test_display_queue_fields(self):
+        lines = ["10:00:01.000 iPad {'ticks0': 0, 'ticks1': 60, 'ticks2p': 0, 'queue_max': 1, 'late_drop': 0}",
+                 "10:00:02.000 iPad {'ticks0': 1, 'ticks1': 59, 'ticks2p': 0, 'queue_max': 2, 'late_drop': 3}",
+                 "10:00:03.000 iPad {'ticks0': 0, 'ticks1': 60, 'ticks2p': 0, 'queue_max': 1, 'late_drop': 1}"]
+        s = measure.summarize_log(lines)
+        self.assertEqual((s["queue_max"], s["late_drop"]), (2, 4))
+        self.assertEqual(s["one_frame_tick_ratio"], round(179 / 180, 4))
+        text = measure.format_summary(s)
+        self.assertIn("等待显示的帧数 最大: 2", text)
+        self.assertIn("排队超深丢掉的帧数: 4", text)
+
+    def test_old_log_without_display_queue_fields_gives_none(self):
+        s = measure.summarize_log(M1_LOG.splitlines())
+        self.assertIsNone(s["queue_max"])
+        self.assertIsNone(s["late_drop"])
+        self.assertIn("排队超深丢掉的帧数: None", measure.format_summary(s))
+
     def test_stall_second_counts_gap_of_exactly_three(self):
         lines = [f"10:00:0{i}.000 iPad {{'gap_max': {g}, 'ticks1': 60}}" for i, g in enumerate([2, 3, 4], 1)]
         self.assertEqual(measure.summarize_log(lines)["stall_seconds"], 2)

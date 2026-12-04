@@ -398,6 +398,67 @@ final class ClockSyncTests: XCTestCase {
     }
 }
 
+final class FramePacerTests: XCTestCase {
+    func testEmptyQueueGivesNil() {
+        var p = FramePacer<Int>()
+        XCTAssertNil(p.pop())
+        XCTAssertEqual(p.depth, 0)
+    }
+
+    func testOneFramePerTickOldestFirst() {
+        var p = FramePacer<Int>()
+        XCTAssertNil(p.push(1)); XCTAssertNil(p.push(2))
+        XCTAssertEqual(p.depth, 2)
+        XCTAssertEqual(p.pop(), 1)   // 一个周期只出一帧，另一帧留到下个周期
+        XCTAssertEqual(p.depth, 1)
+        XCTAssertEqual(p.pop(), 2)
+        XCTAssertNil(p.pop())
+    }
+
+    func testOverDepthDropsOldest() {
+        var p = FramePacer<Int>(capacity: 2)
+        XCTAssertNil(p.push(1)); XCTAssertNil(p.push(2))
+        XCTAssertEqual(p.push(3), 1)
+        XCTAssertEqual(p.push(4), 2)
+        XCTAssertEqual(p.depth, 2)
+        XCTAssertEqual(p.pop(), 3)
+        XCTAssertEqual(p.pop(), 4)
+        let s = p.takeStats()
+        XCTAssertEqual(s.queueMax, 2)
+        XCTAssertEqual(s.lateDrop, 2)
+    }
+
+    func testClearReturnsPendingAndIsNotALateDrop() {
+        var p = FramePacer<Int>()
+        _ = p.push(1); _ = p.push(2)
+        XCTAssertEqual(p.clear(), [1, 2])
+        XCTAssertEqual(p.depth, 0)
+        XCTAssertNil(p.pop())
+        XCTAssertEqual(p.takeStats().lateDrop, 0)
+    }
+
+    func testStatsResetEachSecondAndCarryStandingDepth() {
+        var p = FramePacer<Int>()
+        _ = p.push(1); _ = p.push(2); _ = p.push(3)
+        _ = p.pop()
+        var s = p.takeStats()
+        XCTAssertEqual(s.queueMax, 2); XCTAssertEqual(s.lateDrop, 1)
+        s = p.takeStats()            // 还排着一帧：下一秒的最大深度从 1 起
+        XCTAssertEqual(s.queueMax, 1); XCTAssertEqual(s.lateDrop, 0)
+        _ = p.pop()
+        _ = p.takeStats()
+        s = p.takeStats()
+        XCTAssertEqual(s.queueMax, 0)
+    }
+
+    func testCapacityIsAtLeastOne() {
+        var p = FramePacer<Int>(capacity: 0)
+        XCTAssertNil(p.push(1))
+        XCTAssertEqual(p.push(2), 1)
+        XCTAssertEqual(p.pop(), 2)
+    }
+}
+
 final class PacingStatsTests: XCTestCase {
     func testTickBucketsAndLongestGap() {
         var s = PacingStats()
