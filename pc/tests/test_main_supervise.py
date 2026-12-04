@@ -125,9 +125,9 @@ class SuperviseTest(unittest.TestCase):
         self.assertEqual(kw["size"], (1600, 1200))
         self.assertEqual(kw["build"], "dev")
         self.assertIsInstance(kw["tap"], video.StreamTap)
-        self.assertIn("ddagrab=output_idx=1:framerate=30:draw_mouse=0,hwdownload,format=bgra,"
-                      "scale=out_color_matrix=bt709:out_range=limited:threads=4,format=nv12", cmd)
-        self.assertEqual(cmd[cmd.index("-bsf:v") + 1], video.COLOR_TAG + ",dump_extra")
+        self.assertIn("ddagrab=output_idx=1:framerate=30:draw_mouse=0,"
+                      "vpp_amf=format=nv12:color_profile=bt709:out_color_range=studio", cmd)
+        self.assertEqual(cmd[cmd.index("-bsf:v") + 1], video.COLOR_TAG)       # 默认封装 flv：不再 dump_extra
         self.assertEqual(kw["color"], (1, 0))
 
     def test_build_comes_from_environment(self):
@@ -257,7 +257,7 @@ class SuperviseTest(unittest.TestCase):
         _, kw, cmd, _ = self.calls[0]
         self.assertEqual(found[0], (2048, 1536))
         self.assertEqual((kw["size"], kw["fps_top"], kw["color"]), ((2048, 1536), 60, (1, 0)))
-        self.assertTrue(any("模式 native：2048x1536，60 帧，截屏路径 cpu709，编码参数 默认，色彩 (1, 0)" in l for l in self.logs),
+        self.assertTrue(any("模式 native：2048x1536，60 帧，截屏路径 vpp，编码参数 默认，色彩 (1, 0)" in l for l in self.logs),
                         self.logs)
 
     def test_default_mode_is_smooth_60(self):
@@ -267,6 +267,7 @@ class SuperviseTest(unittest.TestCase):
 
     def test_capture_and_enc_args_reach_the_ffmpeg_command(self):
         self.a.capture, self.a.enc_args = "cpu709", "-rc qvbr -qvbr_quality_level 22"
+        self.a.container = "h264"
         self.go()
         self.assertEqual(self.calls[0][1]["color"], (1, 0))        # 画面配置里的色彩跟着截屏路径走
         cmd = self.calls[0][2]
@@ -279,17 +280,17 @@ class SuperviseTest(unittest.TestCase):
 
     def test_container_reaches_the_ffmpeg_command_and_the_mode_line(self):
         self.go()
-        self.assertEqual(self.calls[0][2][-3:], ["-f", "h264", "pipe:1"])          # 默认见 video.CONTAINER
-        self.assertTrue(any("模式 smooth：" in l and l.endswith("，封装 h264") for l in self.logs), self.logs)
-        self.setUp()
-        self.a.container = "flv"
-        self.go()
-        self.assertEqual(self.calls[0][2][-3:], ["-f", "flv", "pipe:1"])
+        self.assertEqual(self.calls[0][2][-3:], ["-f", "flv", "pipe:1"])           # 默认见 video.CONTAINER
         self.assertTrue(any("模式 smooth：" in l and l.endswith("，封装 flv") for l in self.logs), self.logs)
         self.setUp()
-        with mock.patch.object(video, "CONTAINER", "flv"):                           # 模块默认值改了，不带参数也跟着变
+        self.a.container = "h264"
+        self.go()
+        self.assertEqual(self.calls[0][2][-3:], ["-f", "h264", "pipe:1"])
+        self.assertTrue(any("模式 smooth：" in l and l.endswith("，封装 h264") for l in self.logs), self.logs)
+        self.setUp()
+        with mock.patch.object(video, "CONTAINER", "h264"):                          # 模块默认值改了，不带参数也跟着变
             self.go()
-        self.assertEqual(self.calls[0][2][-3:], ["-f", "flv", "pipe:1"])
+        self.assertEqual(self.calls[0][2][-3:], ["-f", "h264", "pipe:1"])
 
     def test_display_options_go_into_the_control_hello_only_when_given(self):
         self.go()
@@ -465,7 +466,7 @@ class SuperviseTest(unittest.TestCase):
                     mock.patch.object(usbscreen, "display", display, create=True):
                 self.go(rect=(1920, 0, 3968, 1536))
             line = next(l for l in self.logs if l.startswith("模式 native"))
-            self.assertTrue(line.endswith(want + "，封装 h264"), line)   # 封装排在缩放后面
+            self.assertTrue(line.endswith(want + "，封装 flv"), line)   # 封装排在缩放后面
 
     def test_smooth_scale_note(self):
         for scale, want in ((150, "色彩 (1, 0)，缩放 150%"),
@@ -477,7 +478,7 @@ class SuperviseTest(unittest.TestCase):
                     mock.patch.object(usbscreen, "display", display, create=True):
                 self.go()
             line = next(l for l in self.logs if l.startswith("模式 smooth"))
-            self.assertTrue(line.endswith(want + "，封装 h264"), line)
+            self.assertTrue(line.endswith(want + "，封装 flv"), line)
 
     def test_without_switch_flag_display_module_is_not_touched(self):
         with mock.patch.dict(sys.modules, {"usbscreen.display": None}):   # 一导入就报错

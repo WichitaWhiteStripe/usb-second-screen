@@ -44,7 +44,7 @@ class SplitFrameTest(unittest.TestCase):
 
 class FfmpegCmdV2Test(unittest.TestCase):
     def test_no_periodic_keyframes_and_fps_parameter(self):
-        cmd = video.ffmpeg_cmd("ffmpeg.exe", 1, fps=30)
+        cmd = video.ffmpeg_cmd("ffmpeg.exe", 1, fps=30, capture="cpu709", container="h264")
         joined = " ".join(cmd)
         self.assertIn(f"-g {video.GOP}", joined)
         self.assertGreaterEqual(video.GOP, 36000)   # 至少 10 分钟才可能有一个完整帧，等于没有周期关键帧

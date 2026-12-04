@@ -28,7 +28,9 @@ class CommandTest(unittest.TestCase):
 
     def test_default_encoder_args_are_the_screened_high_25m_candidate(self):
         # 实际截屏用的默认参数就是离线筛选、上机复测选出来的那一组（两处各写一份，video 不依赖 offline）
-        self.assertEqual(video.ENC_ARGS, offline.CANDIDATES["high_25m"] + offline._ALWAYS)
+        base = offline.CANDIDATES["high_25m"] + offline._ALWAYS
+        self.assertEqual(video.ENC_ARGS[:len(base)], base)
+        self.assertEqual(video.ENC_ARGS[len(base):], ["-async_depth", "1", "-latency", "1"])   # 里程碑 3 加的两项，离线筛选不带
 
     def test_preanalysis_candidate_is_base_plus_an_explicit_switch(self):
         self.assertEqual(offline.CANDIDATES["base_preanalysis"], offline.CANDIDATES["base"] + ["-preanalysis", "1"])

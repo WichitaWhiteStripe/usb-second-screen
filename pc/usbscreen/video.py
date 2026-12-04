@@ -40,6 +40,7 @@ Capture = collections.namedtuple("Capture", "tail color tag pre fps_mode", defau
 CAPTURES = {
     # 第 1 步起一直在用：swscale 默认转成 BT.601 有限范围，协议里没有 601 的取值，所以不标
     "cpu": Capture("hwdownload,format=bgra,format=nv12", (0, 0), None),
+    # 曾经的默认路径：放视频时出帧也稳在 60，颜色是标明的 BT.709（docs/notes/step2-m2-experiments.md 4.3、4.4）
     # 同样在 CPU 上转，但写明 BT.709 有限范围（实测色条偏差 0）。threads=4：转色分 4 个线程做，
     # 原生 60 帧放视频时 ffmpeg 从约 1.8 核降到约 1.2 核，出帧一样稳（docs/notes/step2-m2-experiments.md 4.3）
     "cpu709": Capture("hwdownload,format=bgra,scale=out_color_matrix=bt709:out_range=limited:threads=4,format=nv12",
@@ -60,21 +61,27 @@ CAPTURES = {
     "vpp": Capture("vpp_amf=format=nv12:color_profile=bt709:out_color_range=studio", (1, 0), COLOR_TAG,
                    ("-init_hw_device", "d3d11va=dx", "-filter_hw_device", "dx"), "passthrough"),
 }
-CAPTURE = "cpu709"    # 默认的截屏路径：放视频时出帧也稳在 60，颜色是标明的 BT.709（docs/notes/step2-m2-experiments.md 4.3、4.4）
+# 默认的截屏路径：放视频时 ffmpeg 约 0.1 核（cpu709 为 1.1～1.7 核）；翻转→显示中位不高于 cpu709；颜色关卡通过
+# （docs/notes/step2-m3-experiments.md 第 2.1、5.1 节）
+CAPTURE = "vpp"
 # 默认的编码参数，两种模式共用：High 档 CBR 25 Mbps，即离线筛选里的 high_25m 加上不跳帧、不填充
 # （和 offline.CANDIDATES["high_25m"] + offline._ALWAYS 相同，有测试盯着）。
 # 上机复测原生 60 帧：翻转→提交显示中位 89.4 ms（15 Mbps 的 base 是 113.6 ms），停下 0.5 s 正文 PSNR 59.64 dB；
 # qvbr、hqcbr 码控会让编码输出多晚约 400 ms，不可用（docs/notes/step2-m2-experiments.md 第 6 节）。
 # 设成 None 时退回 encode_args 里按 bitrate_m 拼的那一组（里程碑 1 的 15 Mbps）
 ENC_ARGS = ["-usage", "ultralowlatency", "-profile:v", "high", "-rc", "cbr", "-b:v", "25M", "-maxrate", "30M",
-            "-frame_skipping", "0", "-filler_data", "0"]
+            "-frame_skipping", "0", "-filler_data", "0",
+            # 翻转→显示中位 89.2/89.7 ms，不加是 93.4/98.0；95% 约 103 对 120（docs/notes/step2-m3-experiments.md 第 5.2 节）
+            "-async_depth", "1", "-latency", "1"]
 
 
 # ffmpeg 输出用哪种封装。"h264" 是裸 Annex-B：一帧收没收完要等下一帧的开头出现才知道，每帧多等一个帧间隔。
 # "flv" 每帧自带长度，读够就交（flv.FlvSplitter）；发给 iPad 的内容不变。
 # 封装还影响 ffmpeg 补不补帧，见 sync_args。
 CONTAINERS = ("h264", "flv")
-CONTAINER = "h264"
+# 默认 flv：每帧早一个帧间隔，翻转→显示中位 vpp+flv 94.8/95.0 ms，vpp+h264 112.1/107.2 ms
+# （docs/notes/step2-m3-experiments.md 第 3、5.1 节）
+CONTAINER = "flv"
 
 
 def path_color(capture=None):
