@@ -9,8 +9,8 @@ protocol ServerDelegate: AnyObject {
     func serverStateChanged(_ text: String)
     /// 本端握手里除 protocol、role 之外的字段（任意线程）
     func serverHelloFields() -> [String: Any]
-    /// 控制连接握手完成 / 结束（控制读线程）
-    func serverControlUp()
+    /// 控制连接握手完成 / 结束（控制读线程）。peer 是电脑发来的握手内容（里面可能带显示方式的选项）
+    func serverControlUp(_ peer: [String: Any])
     func serverControlDown()
     func serverCursor(_ c: CursorMsg)
     func serverMeasure(_ m: MeasureMsg)
@@ -100,13 +100,14 @@ final class Server {
     static let port: UInt16 = 27100
     weak var delegate: ServerDelegate?
 
-    private let stateLock = NSLock()   // 保护下面六个
+    private let stateLock = NSLock()   // 保护下面七个
     private var session: String?
     private var control: Connection?
     private var video: Connection?
     private var clock = ClockSync()
     private var clockValidFrom: UInt64 = 0  // 发出时刻早于它的心跳，应答回来不计入对时（见 resetClock）
     private var pingSeq: UInt32 = 0
+    private var pongUsMax: UInt64 = 0       // 发一条心跳应答最长花了多久（微秒）；takePongUsMax 取走并清零
     /// 画面消息的交付（serverConfig / serverFrame）和会话切换互斥：
     /// 会话一换，旧画面连接上还在路上的配置和帧就不再交给解码器（否则旧世代号会盖住新会话的世代 1）。
     /// 控制连接的登记 / 注销和随之的 serverControlUp / serverControlDown、状态文字在同一段里做完，
@@ -139,6 +140,15 @@ final class Server {
     var clockOffsetUs: Int64? {
         stateLock.lock(); defer { stateLock.unlock() }
         return clock.offsetUs
+    }
+
+    /// 上次调用以来，发一条心跳应答（从收到请求到发送调用返回）最长花了多少微秒；取走后清零。任意线程。
+    /// 心跳往返变慢时用它分辨：是应答卡在了这条连接的发送上，还是慢在别处。
+    func takePongUsMax() -> Int {
+        stateLock.lock(); defer { stateLock.unlock() }
+        let v = pongUsMax
+        pongUsMax = 0
+        return Int(min(v, UInt64(Int32.max)))
     }
 
     /// App 回到前台时调用（任意线程）：离开前台期间的对时样本作废，从头对时。
@@ -246,13 +256,13 @@ final class Server {
             return
         }
         switch role {
-        case "control": runControl(conn, sid)
+        case "control": runControl(conn, sid, peer)
         case "video": runVideo(conn, sid)
         default: break  // 不认识的用途（比如以后的 tiles）：关掉
         }
     }
 
-    private func runControl(_ conn: Connection, _ sid: String) {
+    private func runControl(_ conn: Connection, _ sid: String, _ peer: [String: Any]) {
         conn.setReceiveTimeout(seconds: 3)  // 3 秒内控制连接上没收到任何消息就判定断线
         videoGate.lock()  // 等旧画面连接手上那条消息交付完；之后它的消息不再交付
         stateLock.lock()
@@ -260,7 +270,7 @@ final class Server {
         session = sid; control = conn; video = nil
         clock.reset()
         stateLock.unlock()
-        delegate?.serverControlUp()
+        delegate?.serverControlUp(peer)
         delegate?.serverStateChanged("")
         videoGate.unlock()
         // 新的顶掉旧的：旧会话的全部连接关掉
@@ -270,7 +280,12 @@ final class Server {
         loop: while let m = conn.readMessage() {
             switch Msg(rawValue: m.type) {
             case .ping?:
-                if let p = Wire.parsePing(m.payload) { conn.send(Wire.pong(seq: p.seq, t: p.t, tRx: nowUs())) }
+                if let p = Wire.parsePing(m.payload) {
+                    let tRx = nowUs()
+                    conn.send(Wire.pong(seq: p.seq, t: p.t, tRx: tRx))
+                    let took = nowUs() &- tRx
+                    stateLock.lock(); pongUsMax = max(pongUsMax, took); stateLock.unlock()
+                }
             case .pong?:  // 应答不引出任何东西
                 if let p = Wire.parsePong(m.payload) {
                     let now = nowUs()

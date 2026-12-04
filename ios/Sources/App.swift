@@ -21,23 +21,17 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
 final class ViewController: UIViewController, ServerDelegate {
     private let server = Server()
     private let decoder = VideoDecoder()
-    private let videoLayer = AVSampleBufferDisplayLayer()
+    private var presenter: Presenter = SampleLayerPresenter(timed: false)  // 当前这条上屏的路；每个控制会话按握手里的选项换
+    private var display = DisplayOptions.standard                          // 实际生效的显示方式
     private let dot = CALayer()
     private let status = UILabel()      // 屏幕中间的连接状态
     private let recovering = UILabel()  // 角落的小提示：已连上，但这一轮的第一帧还没到
     private let sendQueue = DispatchQueue(label: "control.send")  // 所有发往电脑的消息都从这里发，主线程和解码线程不碰 socket
     private static let invalidSessionCode: Int32 = -12903        // kVTInvalidSessionErr
     private static let invalidSessionGrace = 0.15                // 秒；里程碑 1 实测解码器报错比「暂停」早约 7 ms
-    /// 按刷新节拍显示（规格 8.2）：解完的帧先排队，每个刷新周期显示最旧的一帧。
-    /// 关掉就是原来的「解完马上交给图层」，留着对比用
-    private static let pacedDisplay = true
-    private static let pacerDepth = 2                            // 排队超过这么多帧就丢最旧的：额外延迟约一帧
-
-    /// 解完、包好样本、等着显示的一帧
-    private struct Pending {
-        let out: VideoDecoder.Output
-        let sample: CMSampleBuffer
-    }
+    // 按刷新节拍显示（规格 8.2）：解完的帧先排队，每个刷新周期显示最旧的一帧；不按节拍就是「解完马上交给图层」。
+    // 按不按节拍、最多排几帧（超过就丢最旧的，额外延迟约一帧）、走哪条路上屏，都由 DisplayOptions 定：
+    // 电脑在握手里指定，applyDisplay 生效；presenter 和 display 只在主线程碰
 
     // 以下只在主线程读写
     private var paused = false                // 不在前台（已发过「暂停」）
@@ -47,10 +41,13 @@ final class ViewController: UIViewController, ServerDelegate {
     private var lastStats = CACurrentMediaTime()
     private var videoSize = CGSize(width: 1600, height: 1200)
     private var lumaHigh: Bool?               // 亮度探测：上一帧在中点之上还是之下
-    private var pacer = FramePacer<Pending>(capacity: ViewController.pacerDepth)  // 等着显示的帧，每个刷新周期取一帧
+    private var pacer = FramePacer<VideoDecoder.Output>(capacity: DisplayOptions.standard.queue)  // 等着显示的帧，每个刷新周期取一帧
+    private var lastTarget = 0.0              // 最近一次刷新回调给的目标显示时刻（秒）
+    private var framePeriod = 1.0 / 60        // 刷新周期（秒）；和 lastTarget 一起推算不按节拍时一帧最早在哪个刷新时刻上屏
 
-    private let statsLock = NSLock()          // 保护下面三个（解码线程、网络线程和主线程都会碰）
+    private let statsLock = NSLock()          // 保护下面四个（解码线程、网络线程和主线程都会碰）
     private var pacing = PacingStats()
+    private var pacedNow = DisplayOptions.standard.paced  // 现在按不按刷新节拍显示（解码线程记节奏时要知道）
     private var newFrames = 0                 // 只在关掉按节拍显示时用：上个刷新周期以来新解出的帧数
     private var pendingCursor: [UInt64] = []  // 上个刷新周期以来画过的光标消息的钩子时刻
 
@@ -66,8 +63,7 @@ final class ViewController: UIViewController, ServerDelegate {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
-        videoLayer.videoGravity = .resizeAspect
-        view.layer.addSublayer(videoLayer)
+        view.layer.addSublayer(presenter.layer)
         dot.bounds = CGRect(x: 0, y: 0, width: 14, height: 14)
         dot.cornerRadius = 7
         dot.backgroundColor = UIColor.white.cgColor
@@ -112,7 +108,7 @@ final class ViewController: UIViewController, ServerDelegate {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        videoLayer.frame = view.bounds
+        presenter.layout(bounds: view.bounds, videoSize: videoSize)
         status.frame = CGRect(x: 0, y: view.bounds.midY - 20, width: view.bounds.width, height: 40)
         recovering.frame = CGRect(x: 12, y: view.bounds.maxY - 28, width: 120, height: 20)
     }
@@ -121,6 +117,27 @@ final class ViewController: UIViewController, ServerDelegate {
     private func setAwaitingFrame(_ on: Bool) {
         awaitingFrame = on
         recovering.isHidden = !on
+    }
+
+    /// 换显示方式（新的控制会话按握手里的选项来）。这台设备上造不出来的方式退回系统视频图层。
+    /// 只在主线程调用；调用前排队的帧已经清空。
+    private func applyDisplay(_ wanted: DisplayOptions) {
+        if wanted == display { return }
+        var effective = wanted
+        var made = Presenters.make(wanted.kind)
+        if made == nil {
+            effective = DisplayOptions(kind: .layer, queue: wanted.queue)
+            made = Presenters.make(.layer)
+        }
+        guard let next = made else { return }
+        presenter.clear()
+        presenter.layer.removeFromSuperlayer()
+        presenter = next
+        view.layer.insertSublayer(next.layer, at: 0)   // 垫在最底下：光标点和状态文字都在它上面
+        next.layout(bounds: view.bounds, videoSize: videoSize)
+        display = effective
+        pacer = FramePacer<VideoDecoder.Output>(capacity: effective.queue)
+        statsLock.lock(); pacedNow = effective.paced; statsLock.unlock()
     }
 
     /// 节奏统计从头记（新会话、回到前台）：否则第一条「帧间隔」会是断开或暂停的时长。任意线程。
@@ -150,7 +167,7 @@ final class ViewController: UIViewController, ServerDelegate {
         }
         decoder.invalidate()
         dropPending(ack: true)                 // 排着没显示的帧不显示了，照「没显示」回报
-        videoLayer.flushAndRemoveImage()
+        presenter.clear()
         setAwaitingFrame(server.hasControl)
         resumeWaitSince = nil
     }
@@ -177,6 +194,13 @@ final class ViewController: UIViewController, ServerDelegate {
     // MARK: 每个刷新周期
 
     @objc private func tick(_ link: CADisplayLink) {
+        let began = CACurrentMediaTime()
+        defer {  // 主线程处理这个刷新周期花了多久（含显示一帧）
+            let ms = (CACurrentMediaTime() - began) * 1000
+            statsLock.lock(); pacing.tickTook(ms: ms); statsLock.unlock()
+        }
+        lastTarget = link.targetTimestamp
+        if link.duration > 0 { framePeriod = link.duration }
         let now = link.timestamp
         if paused {
             // 不在前台：不记节奏、不发统计（这段时间没有画面，记下来只会被当成卡顿）
@@ -188,8 +212,8 @@ final class ViewController: UIViewController, ServerDelegate {
         var shown = 0
         let next = pacer.pop()
         // 队列长期多垫着一帧时裁掉的最旧那帧：没显示，回报 0，不参与亮度探测
-        if let old = next.trimmed { report(old.out, tPresent: 0, probe: false) }
-        if let p = next.frame { present(p); shown = 1 }
+        if let old = next.trimmed { report(old, tPresent: 0, probe: false) }
+        if let out = next.frame { present(out, target: link.targetTimestamp); shown = 1 }
         if roundStarting {
             // 新会话或刚回到前台，首帧还没显示：等画面的这一段不是卡顿，不记节奏、不发统计；该要完整帧照要
             statsLock.lock(); pendingCursor.removeAll(); statsLock.unlock()
@@ -251,6 +275,8 @@ final class ViewController: UIViewController, ServerDelegate {
         fields["queue_max"] = q.queueMax                                 // 这一秒等着显示的帧最多排了几帧
         fields["late_drop"] = q.lateDrop                                 // 这一秒因排队超深丢掉的帧数
         fields["queue_avg"] = (q.queueAvg * 100).rounded() / 100         // 这一秒各周期取帧前排着几帧，平均
+        fields["display"] = display.label                                // 实际生效的显示方式和排队深度，如 "layer/2"
+        fields["pong_us_max"] = server.takePongUsMax()                   // 这一秒发一条心跳应答最长花了多久（微秒）
         fields["last_error"] = s.lastError
         fields["thermal"] = ProcessInfo.processInfo.thermalState.rawValue  // 0 正常、1 偏热、2 严重、3 危急
         if !s.vtMatrix.isEmpty { fields["vt_matrix"] = s.vtMatrix }      // 解码器自己标的色彩矩阵，核对颜色用
@@ -261,49 +287,41 @@ final class ViewController: UIViewController, ServerDelegate {
 
     private func decoded(_ out: VideoDecoder.Output) {
         statsLock.lock()
-        if !ViewController.pacedDisplay { newFrames += 1 }
+        if !pacedNow { newFrames += 1 }
         pacing.frameArrived(at: CACurrentMediaTime())
         statsLock.unlock()
-        var fmt: CMVideoFormatDescription?
-        CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: out.image, formatDescriptionOut: &fmt)
-        var sample: CMSampleBuffer?
-        if let f = fmt {
-            var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: .invalid, decodeTimeStamp: .invalid)
-            CMSampleBufferCreateReadyWithImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: out.image, formatDescription: f,
-                                                     sampleTiming: &timing, sampleBufferOut: &sample)
-        }
-        if let sb = sample, let arr = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: true), CFArrayGetCount(arr) > 0 {
-            let dict = unsafeBitCast(CFArrayGetValueAtIndex(arr, 0), to: CFMutableDictionary.self)
-            CFDictionarySetValue(dict, Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
-                                 Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
-        }
-        let ready = sample
+        // 包成样本、交给图层都在显示那一刻由 presenter 做（各条上屏的路要的东西不一样）
         DispatchQueue.main.async {
-            // 没显示的帧（暂停期间到的、包不成样本的）回报 0
-            guard let sb = ready, !self.paused else { self.report(out, tPresent: 0, probe: true); return }
-            let p = Pending(out: out, sample: sb)
-            if ViewController.pacedDisplay {
+            // 没显示的帧（暂停期间到的、交不出去的）回报 0
+            guard !self.paused else { self.report(out, tPresent: 0, probe: true); return }
+            if self.display.paced {
                 // 排队等下一个刷新周期；超深被挤掉的那帧没显示过，回报 0，也不参与亮度探测
-                if let old = self.pacer.push(p) { self.report(old.out, tPresent: 0, probe: false) }
+                if let old = self.pacer.push(out) { self.report(old, tPresent: 0, probe: false) }
             } else {
-                self.present(p)
+                // 不按节拍：现在就交，它最早在此刻之后最近的那个刷新时刻上屏
+                self.present(out, target: Vsync.next(after: CACurrentMediaTime(), lastTarget: self.lastTarget,
+                                                     period: self.framePeriod))
             }
         }
     }
 
     // MARK: 显示与回报（主线程）
 
-    /// 把一帧交给图层（立即显示），并回报；提交显示的时刻取交给图层之后的现在。只在前台调用。
-    private func present(_ p: Pending) {
-        if videoLayer.status == .failed { videoLayer.flush() }
-        videoLayer.enqueue(p.sample)
-        let tPresent = nowUs()
+    /// 把一帧显示出来并回报。target 是它的目标显示时刻（秒）：按节拍显示时是这个刷新周期的目标时刻，
+    /// 不按节拍时是交出去之后最近的那个刷新时刻。回报里的「提交显示」填的就是它（规格 4.1 甲），
+    /// 不再是交给图层的那一刻；两者之差记进统计（present_lead_ms），旧数字靠它换算。只在前台调用。
+    private func present(_ out: VideoDecoder.Output, target: CFTimeInterval) {
+        guard presenter.show(out.image, target: target) else { report(out, tPresent: 0, probe: true); return }
+        let handed = CACurrentMediaTime()
+        let shownAt = max(target, handed)      // 交出去的时刻已经过了目标时刻（主线程晚了）：不能早于交出去
+        statsLock.lock(); pacing.presented(leadMs: (shownAt - handed) * 1000); statsLock.unlock()
+        let tPresent = shownAt.isFinite && shownAt > 0 ? UInt64(shownAt * 1_000_000) : nowUs()
         if awaitingFrame { setAwaitingFrame(false) }
         if roundStarting {  // 这一轮的首帧：从现在起照常记节奏、发统计
             roundStarting = false
             lastStats = CACurrentMediaTime()
         }
-        report(p.out, tPresent: tPresent, probe: true)
+        report(out, tPresent: tPresent, probe: true)
     }
 
     /// 帧回报；tPresent 为 0 表示这帧没显示。probe 为 false 时不参与亮度探测（排队时被丢掉的帧）。
@@ -324,7 +342,7 @@ final class ViewController: UIViewController, ServerDelegate {
     /// 丢掉排着还没显示的帧。ack 为 true 时照「没显示」回报（电脑端按回报数未确认的帧）；
     /// 控制会话换了或断了时不回报：旧会话的回报不能发到新会话上。
     private func dropPending(ack: Bool) {
-        for p in pacer.clear() where ack { report(p.out, tPresent: 0, probe: false) }
+        for out in pacer.clear() where ack { report(out, tPresent: 0, probe: false) }
     }
 
     // MARK: ServerDelegate（网络线程）
@@ -360,7 +378,8 @@ final class ViewController: UIViewController, ServerDelegate {
     }
 
     /// 新的控制会话。可能是顶掉旧会话来的（那时旧会话不会再报 serverControlDown），所以这里把每样状态都重置一遍。
-    func serverControlUp() {
+    func serverControlUp(_ peer: [String: Any]) {
+        let wanted = DisplayOptions(hello: peer)   // 这次会话怎么显示；电脑没指定就是默认
         decoder.reset()
         decoder.probeLuma = false
         resetPacing()
@@ -368,7 +387,8 @@ final class ViewController: UIViewController, ServerDelegate {
             self.lumaHigh = nil
             self.dropPending(ack: false)           // 旧会话排着没显示的帧不要
             _ = self.pacer.takeStats()
-            self.videoLayer.flushAndRemoveImage()  // 被顶掉的旧会话留下的画面不留
+            self.presenter.clear()                 // 被顶掉的旧会话留下的画面不留
+            self.applyDisplay(wanted)              // 排队的帧已清空，这时换显示方式
             self.setAwaitingFrame(true)
             self.roundStarting = true              // 首帧显示前不记节奏、不发统计
             self.resumeWaitSince = nil
@@ -384,7 +404,7 @@ final class ViewController: UIViewController, ServerDelegate {
         decoder.probeLuma = false
         DispatchQueue.main.async {
             self.dropPending(ack: false)           // 排着没显示的帧不要，否则下个刷新周期又把旧画面补回来
-            self.videoLayer.flushAndRemoveImage()  // 断开时清掉旧画面
+            self.presenter.clear()                 // 断开时清掉旧画面
             self.dot.isHidden = true
             self.lumaHigh = nil
             self.setAwaitingFrame(false)
@@ -421,8 +441,9 @@ final class ViewController: UIViewController, ServerDelegate {
         decoder.configure(c)
         DispatchQueue.main.async {
             if c.width > 0, c.height > 0 { self.videoSize = CGSize(width: Int(c.width), height: Int(c.height)) }
+            self.presenter.layout(bounds: self.view.bounds, videoSize: self.videoSize)
             self.dropPending(ack: true)            // 旧世代排着没显示的帧不显示了
-            self.videoLayer.flushAndRemoveImage()  // 新世代：旧画面不可靠，等这一世代的完整帧
+            self.presenter.clear()                 // 新世代：旧画面不可靠，等这一世代的完整帧
             self.setAwaitingFrame(true)
         }
     }
