@@ -43,7 +43,10 @@ def _scale_note(mode, rect):
 
 
 def _set_scale(display, mode):
-    """把虚拟屏的缩放设成这种模式配的值（只在本次启动会切分辨率时调）。改了返回 True；设不成只记一行，不影响运行。"""
+    """把虚拟屏的缩放设成这种模式配的值。允许切屏（没有 --keep-display）时每次启动设一次，分辨率本来就对也会设。
+
+    改了返回 True；设不成只记一行，不影响运行。
+    """
     try:
         return display.ensure_scale(mode.scale, log)
     except Exception as e:

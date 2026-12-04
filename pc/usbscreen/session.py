@@ -355,7 +355,7 @@ def run_session(open_conn, video_cmd, rect, log, *, hook=None, source_factory=vi
 
     open_conn()：返回一条连到 iPad 27100 端口的新连接（控制连接和每个世代的画面连接都用它开）。
     video_cmd(fps)：返回 ffmpeg 命令行。
-    fps_top：这种模式的最高帧率（smooth 60、native 30）；adaptive_fps=False 时帧率永远不变（回放实验用）。
+    fps_top：这种模式的最高帧率（smooth、native 都是 60）；adaptive_fps=False 时帧率永远不变（回放实验用）。
     color：画面配置消息里的 (色彩矩阵, 范围)。
     current_pos(rect)：返回当前鼠标位置 (x, y, 是否在虚拟屏内) 或 None；连上后先发一次，iPad 不用等鼠标动才有光标。
     不给 hook 时它和钩子一起取自 cursor 模块；给了 hook（测试）就只在显式给了 current_pos 时才取。

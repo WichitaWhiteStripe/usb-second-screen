@@ -267,6 +267,19 @@ class ScaleTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             display.get_scale(VIRT, u)
 
+    def test_current_offset_outside_the_range_is_clamped_not_an_error(self):
+        # 切分辨率后推荐档位和上限会变，系统记着的当前偏移可能落到范围外（实际生效的是夹回范围后的那一档）
+        u = FakeUser32()
+        u.scales[VIRT] = [0, 4, 2]                                     # 记着 200%，现在最多只到 150%
+        self.assertEqual(display.get_scale(VIRT, u), (150, 100, [100, 125, 150]))
+        self.assertFalse(display.ensure_scale(150, lambda m: None, u))  # 已经是 150%，不用设
+        logs = []
+        self.assertTrue(display.ensure_scale(125, logs.append, u))
+        self.assertEqual(u.scale_sets, [(VIRT, 1)])
+        self.assertIn("从 150% 改为 125%", logs[0])
+        u.scales[VIRT] = [-1, -3, 2]                                   # 低于下限：按下限（100%）算
+        self.assertEqual(display.get_scale(VIRT, u), (100, 125, [100, 125, 150, 175]))
+
     def test_ensure_scale_sets_only_the_virtual_display_and_logs_how_to_undo(self):
         u, logs = FakeUser32(), []
         self.assertTrue(display.ensure_scale(200, logs.append, u))

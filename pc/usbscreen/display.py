@@ -228,9 +228,11 @@ def _read_scale(user32, name, source):
     if user32.DisplayConfigGetDeviceInfo(ctypes.byref(g)):
         raise RuntimeError(f"读不到 {name} 的缩放")
     rec = -g.minRel  # 可选范围从 100% 起，所以最小偏移的相反数就是推荐档位的下标
-    if not (g.minRel <= g.curRel <= g.maxRel and 0 <= rec and rec + g.maxRel < len(SCALE_STEPS)):
+    if not (g.minRel <= g.maxRel and 0 <= rec and rec + g.maxRel < len(SCALE_STEPS)):
         raise RuntimeError(f"{name} 的缩放读出来对不上档位表（偏移 最小 {g.minRel}、当前 {g.curRel}、最大 {g.maxRel}）")
-    return SCALE_STEPS[rec + g.curRel], SCALE_STEPS[rec], list(SCALE_STEPS[:rec + g.maxRel + 1]), rec
+    # 切分辨率后推荐档位和上限会变，系统记着的当前偏移可能落在范围外；实际生效的是夹回范围后的那一档
+    cur = min(max(g.curRel, g.minRel), g.maxRel)
+    return SCALE_STEPS[rec + cur], SCALE_STEPS[rec], list(SCALE_STEPS[:rec + g.maxRel + 1]), rec
 
 
 def get_scale(name, user32=None):

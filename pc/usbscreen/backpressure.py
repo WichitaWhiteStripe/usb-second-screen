@@ -56,7 +56,7 @@ class Backpressure:
 class FpsPolicy:
     """iPad 持续跟不上时把帧率降到 30，平稳 5 分钟后升回最高档。时刻单位是秒。不设中间档。
 
-    top 是这种模式的最高帧率（smooth 60、native 30）。top 不高于 30 或 adaptive=False 时永远不变。
+    top 是这种模式的最高帧率（smooth、native 都是 60；按 30 帧回放时是 30）。top 不高于 30 或 adaptive=False 时永远不变。
     非线程安全；跨线程调用时由调用方持锁。
     """
 
