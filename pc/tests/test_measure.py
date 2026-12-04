@@ -180,6 +180,13 @@ class SummarizeM1Test(unittest.TestCase):
             self.assertIsNone(s[key], key)
         self.assertIsNone(measure.summarize_log([])["stall_per_10min"])
 
+    def test_stall_rate_divides_by_rows_that_carry_gap_max(self):
+        lines = ["10:00:01.100 iPad {'ticks1': 60, 'gap_max': 3}",
+                 "10:00:02.100 iPad {'ticks1': 60}",
+                 "10:00:03.100 iPad {'ticks1': 60, 'gap_max': 0}"]
+        s = measure.summarize_log(lines)
+        self.assertEqual((s["stall_seconds"], s["stall_per_10min"]), (1, 300.0))    # 2 行带 gap_max：1/2 × 600
+
     def test_stall_second_counts_gap_of_exactly_three(self):
         lines = [f"10:00:0{i}.000 iPad {{'gap_max': {g}, 'ticks1': 60}}" for i, g in enumerate([2, 3, 4], 1)]
         self.assertEqual(measure.summarize_log(lines)["stall_seconds"], 2)

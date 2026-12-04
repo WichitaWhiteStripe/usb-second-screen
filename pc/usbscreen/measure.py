@@ -116,8 +116,8 @@ def summarize_log(lines):
         "mode": "、".join(dict.fromkeys(modes)) if modes else None,
         "ticks0": sum(t0), "ticks2p": sum(t2),
         "gap_max": max(gap) if gap else None, "stall_seconds": sum(1 for v in gap if v >= 3),
-        # 折算成每 10 分钟几秒，长短不一的测量之间才好比（验收线是 10 分钟 ≤ 1）
-        "stall_per_10min": round(sum(1 for v in gap if v >= 3) * 600 / len(ipad), 2) if ipad else None,
+        # 折算成每 10 分钟几秒，长短不一的测量之间才好比（验收线是 10 分钟 ≤ 1）；分母是带 gap_max 的统计行数
+        "stall_per_10min": round(sum(1 for v in gap if v >= 3) * 600 / len(gap), 2) if gap else None,
         "inflight_max": max(col("inflight_max"), default=None),
         # 按刷新节拍显示之后才有这两个键；旧日志里没有，给 None
         "queue_max": max(col("queue_max"), default=None),
