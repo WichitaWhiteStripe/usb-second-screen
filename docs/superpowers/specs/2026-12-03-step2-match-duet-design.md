@@ -612,7 +612,7 @@ iPad → 电脑：
 | 11 | 恢复 | iPad→电脑 | 空 |
 | 12 | 帧回报 | iPad→电脑 | `epoch u16, seq u32, t_recv u64, t_decoded u64, t_present u64`（没显示的帧 `t_present` 填 0） |
 | 13 | 测量指令 | 电脑→iPad | `mode u8`（0 关、1 亮度探测、2 回传一块）+ 可选矩形 `x u16, y u16, w u16, h u16` |
-| 14 | 测量结果 | iPad→电脑 | `mode u8` + 内容。亮度探测：`epoch u16, seq u32, luma u8, t_recv u64, t_decoded u64, t_present u64`；回传：`epoch u16, seq u32, 像素格式 u8, w u16, h u16` + 像素 |
+| 14 | 测量结果 | iPad→电脑 | `mode u8` + 内容。亮度探测：`epoch u16, seq u32, luma u8, t_recv u64, t_decoded u64, t_present u64`；回传：`epoch u16, seq u32, 像素格式 u8, x u16, y u16, w u16, h u16` + 像素 |
 | 15 | 再见 | 双向 | `reason u8` + UTF-8 说明（版本不符、被新会话顶掉等） |
 
 类型 2 在第 1 版里是「原样回显」。第 2 版里它只表示请求，应答用类型 3。第 1 版的 App 没有握手，电脑在握手阶段就能认出来，不会混用。

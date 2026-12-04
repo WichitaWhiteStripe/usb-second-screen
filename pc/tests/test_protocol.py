@@ -19,9 +19,6 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual(r.feed(stream[3:9]), [(p.STATS, b"{}")])
         self.assertEqual(r.feed(stream[9:]), [(p.PING, b"12345678")])
 
-    def test_cursor_payload(self):
-        self.assertEqual(p.cursor_payload(0.25, 0.5, True), struct.pack(">ffB", 0.25, 0.5, 1))
-
 
 class UsbmuxTest(unittest.TestCase):
     def test_pack_request_header(self):

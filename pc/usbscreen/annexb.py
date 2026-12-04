@@ -19,6 +19,14 @@ def _find_start_codes(buf, start=0):
         i = p + 3
 
 
+def nal_units(au):
+    """把一帧（含起始码）拆成不带起始码的 NAL 列表；空 NAL 丢弃。"""
+    codes = _find_start_codes(au)
+    ends = [a for a, _ in codes[1:]] + [len(au)]
+    nals = (bytes(au[a + n:end]).rstrip(b"\x00") for (a, n), end in zip(codes, ends))  # 去掉 trailing_zero_8bits
+    return [nal for nal in nals if nal]
+
+
 def _nal_info(nal):
     """返回 (类型, 是否新帧开头)。头字节缺失返回 None；片的 first_mb 字节还没到时新帧标记为 None。"""
     if len(nal) < 3:

@@ -64,10 +64,19 @@ class ChartTest(unittest.TestCase):
         self.assertEqual(self.px(10, 1049), (255, 255, 255))
         self.assertEqual([self.px(100 + 200 * i, 1100) for i in range(8)], ui.BARS)
 
+    def test_gray_ramp_below_the_bars(self):
+        self.assertEqual(ui.GRAYS, [32, 64, 96, 128, 160, 192, 224])
+        gw = self.W // 7                                    # 228
+        self.assertEqual([self.px(gw * i + gw // 2, 1175)[0] for i in range(7)], ui.GRAYS)
+        self.assertEqual(self.px(gw // 2, 1150), (32, 32, 32))      # 灰阶行的第一行
+        self.assertEqual(self.px(100, 1149), (255, 255, 255))       # 上一行还是色条（白）
+        self.assertEqual(self.px(1599, 1199), (224, 224, 224))      # 右边除不尽的几列补最后一级
+
     def test_regions_and_text_px(self):
         r = ui.chart_regions(self.W, self.H)
         self.assertEqual(r["text"], (0, 300, 1600, 1050))
-        self.assertEqual(r["bars"], (0, 1050, 1600, 1200))
+        self.assertEqual(r["bars"], (0, 1050, 1600, 1150))
+        self.assertEqual(r["grays"], (0, 1150, 1600, 1200))
         self.assertEqual(ui.text_px(9, 150), 18)
         self.assertEqual(ui.text_px(12, 200), 32)
 

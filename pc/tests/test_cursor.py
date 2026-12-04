@@ -27,6 +27,18 @@ class NormalizeTest(unittest.TestCase):
 
 
 @unittest.skipUnless(sys.platform == "win32", "cursor 仅 Windows")
+class CurrentPosTest(unittest.TestCase):
+    def test_returns_none_or_normalized_position(self):
+        from usbscreen.cursor import current_pos
+        pos = current_pos((0, 0, 1600, 1200))
+        if pos is not None:      # 没有交互桌面时系统不给位置
+            x, y, visible = pos
+            self.assertIsInstance(x, float)
+            self.assertIsInstance(y, float)
+            self.assertEqual(visible, 0 <= x < 1 and 0 <= y < 1)
+
+
+@unittest.skipUnless(sys.platform == "win32", "cursor 仅 Windows")
 class RunHookStopTest(unittest.TestCase):
     def test_stop_already_set_returns(self):
         import threading

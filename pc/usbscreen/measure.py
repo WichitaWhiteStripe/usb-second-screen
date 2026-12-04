@@ -35,7 +35,9 @@ class SecondStats:
         return d
 
 
-_LINE = re.compile(r"^\d\d:\d\d:\d\d (iPad|PC) (\{.*\})\s*$")
+_LINE = re.compile(r"^\d\d:\d\d:\d\d(?:\.\d{3})? (iPad|PC) (\{.*\})\s*$")
+_MODE = re.compile(r"模式 (\w+)：(\d+)x(\d+)，(\d+) 帧")
+_EVENT = re.compile(r"(重新对齐（第 \d+ 次）|(?:恢复|连接)[^：]*：(?:光标确认|首帧显示) \d+ ms|iPad 要完整帧：|会话结束：)")
 
 
 def parse_log(lines):
@@ -49,6 +51,11 @@ def parse_log(lines):
         read += 1
         m = _LINE.match(line)
         if not m:
+            if _EVENT.search(line):
+                pc.setdefault("events", []).append(line.strip())
+            mode = _MODE.search(line)
+            if mode:
+                pc.setdefault("modes", []).append(f"{mode.group(1)} {mode.group(2)}x{mode.group(3)} {mode.group(4)} 帧")
             continue
         try:
             d = ast.literal_eval(m.group(2)) if m.group(1) == "iPad" else json.loads(m.group(2))
@@ -75,11 +82,41 @@ def summarize_log(lines):
     fps, errs, avg, mx = col("decode_fps"), col("decode_errors"), col("decode_ms_avg"), col("decode_ms_max")
     size, send, hook = pc.get("bytes", []), pc.get("send_ms", []), [v for v in pc.get("hook_ms", []) if v <= HOOK_MS_MAX_VALID]
     cb = pc.get("hook_cb_us", [])
+    rtt, o2p, unacked, events = pc.get("rtt_ms", []), pc.get("out2present_ms", []), pc.get("unacked", []), pc.get("events", [])
+    t0, t1, t2, gap = col("ticks0"), col("ticks1"), col("ticks2p"), col("gap_max")
+    ticks = sum(t0) + sum(t1) + sum(t2)
+    step2, modes = col("ticks_step2"), pc.get("modes", [])
+    cur50, cur95 = col("cursor_ms_p50"), col("cursor_ms_p95")
     return {
+        "rtt_n": len(rtt), "rtt_ms_p50": percentile(rtt, 50), "rtt_ms_p99": percentile(rtt, 99),
+        "rtt_ms_max": max(rtt) if rtt else None,
+        "out2present_ms_p50": percentile(o2p, 50), "out2present_ms_p95": percentile(o2p, 95),
+        "out2present_ms_p99": percentile(o2p, 99),
+        "unacked_max": max(unacked) if unacked else None,
+        "realigns": sum(1 for e in events if "重新对齐（第" in e),
+        "keyframe_requests": sum(1 for e in events if "iPad 要完整帧：" in e),
+        "one_frame_tick_ratio": round(sum(t1) / ticks, 4) if ticks else None,
+        # 30 帧会话的节奏：理想是每两个刷新周期恰好一帧，分母是「周期数的一半」。
+        # 日志里出现过 30 帧的模式（含回放）才算；纯 60 帧的会话里这个数没有意义，给 None。不按秒拆：混着跑的日志整段一起算
+        "two_tick_ratio": (round(sum(step2) / (ticks / 2), 4)
+                           if ticks and step2 and any(m.endswith(" 30 帧") for m in modes) else None),
+        "mode": "、".join(dict.fromkeys(modes)) if modes else None,
+        "ticks0": sum(t0), "ticks2p": sum(t2),
+        "gap_max": max(gap) if gap else None, "stall_seconds": sum(1 for v in gap if v >= 3),
+        "inflight_max": max(col("inflight_max"), default=None),
+        # 按刷新节拍显示之后才有这两个键；旧日志里没有，给 None
+        "queue_max": max(col("queue_max"), default=None),
+        "late_drop": sum(col("late_drop")) if col("late_drop") else None,
+        "queue_avg_median": statistics.median(col("queue_avg")) if col("queue_avg") else None,
+        "cursor_ms_p50_median": statistics.median(cur50) if cur50 else None,
+        "cursor_ms_p95_median": statistics.median(cur95) if cur95 else None,
+        "thermal_max": max(col("thermal"), default=None),
+        "events": events,
         "lines_read": read, "lines_bad": bad, "ipad_seconds": len(ipad),
         "fps_median": statistics.median(fps) if fps else None,
         "fps_min": min(fps) if fps else None,
         "fps_below_58": sum(1 for v in fps if v < 58),
+        "fps_below_28": sum(1 for v in fps if v < 28),
         "decode_errors": sum(errs), "error_seconds": sum(1 for v in errs if v > 0),
         "decode_ms_avg_median": statistics.median(avg) if avg else None,
         "decode_ms_max": max(mx) if mx else None,
@@ -97,8 +134,10 @@ def summarize_log(lines):
 
 
 LABELS = [
+    ("mode", "模式（日志里出现过的）"),
     ("lines_read", "读到的日志行数"), ("lines_bad", "格式不对被跳过的统计行"), ("ipad_seconds", "iPad 统计的秒数"),
     ("fps_median", "解码帧率中位"), ("fps_min", "解码帧率最低"), ("fps_below_58", "帧率低于 58 的秒数"),
+    ("fps_below_28", "帧率低于 28 的秒数（30 帧模式看这项）"),
     ("decode_errors", "解码错误合计"), ("error_seconds", "有解码错误的秒数"),
     ("decode_ms_avg_median", "每帧解码耗时中位 ms"), ("decode_ms_max", "最长单帧解码 ms"),
     ("slow20_seconds", "含 >20 ms 慢帧的秒数"), ("slow33_seconds", "含 >33 ms 慢帧的秒数"),
@@ -110,6 +149,19 @@ LABELS = [
     ("hook_ms_nonzero_pct", "hook_ms 非零样本占比 %"),
     ("hook_cb_n", "钩子回调自身耗时样本数"), ("hook_cb_us_p50", "钩子回调自身耗时 µs 中位"),
     ("hook_cb_us_p99", "钩子回调自身耗时 µs 99%"), ("hook_cb_us_max", "钩子回调自身耗时 µs 最大"),
+    ("rtt_n", "心跳往返样本数"), ("rtt_ms_p50", "心跳往返 ms 中位"), ("rtt_ms_p99", "心跳往返 ms 99%"),
+    ("rtt_ms_max", "心跳往返 ms 最大"),
+    ("out2present_ms_p50", "编码输出→提交显示 ms 中位"), ("out2present_ms_p95", "编码输出→提交显示 ms 95%"),
+    ("out2present_ms_p99", "编码输出→提交显示 ms 99%"), ("unacked_max", "未确认帧数 最大"),
+    ("realigns", "重新对齐次数"), ("keyframe_requests", "iPad 要完整帧次数"),
+    ("one_frame_tick_ratio", "恰好一帧新画面的刷新周期占比"),
+    ("two_tick_ratio", "每两个刷新周期恰好一帧的占比（30 帧模式看这项）"), ("ticks0", "没有新帧的刷新周期数"),
+    ("ticks2p", "有两帧以上新帧的刷新周期数"), ("gap_max", "连续没有新帧的最长周期数"),
+    ("stall_seconds", "出现 ≥3 个周期没有新帧的秒数"), ("inflight_max", "在解码中的帧数 最大"),
+    ("queue_max", "等待显示的帧数 最大"), ("late_drop", "排队超深丢掉的帧数"),
+    ("queue_avg_median", "排队深度均值（各秒中位）"),
+    ("cursor_ms_p50_median", "光标带内延迟 ms 中位（各秒中位的中位）"),
+    ("cursor_ms_p95_median", "光标带内延迟 ms 95%（各秒 95% 的中位）"), ("thermal_max", "发热状态 最大"),
 ]
 
 
@@ -120,4 +172,5 @@ def _fmt(key, v):
 
 
 def format_summary(s):
-    return "\n".join(f"{label}: {_fmt(key, s.get(key))}" for key, label in LABELS)
+    lines = [f"{label}: {_fmt(key, s.get(key))}" for key, label in LABELS]
+    return "\n".join(lines + ["事件："] + [f"  {e}" for e in s.get("events", [])])
