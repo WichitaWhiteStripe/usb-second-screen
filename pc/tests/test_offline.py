@@ -50,6 +50,15 @@ class CommandTest(unittest.TestCase):
         self.assertLess(cmd.index("ref.mkv"), i)                           # 是输出选项，在输入之后
         self.assertEqual(plain[plain.index("-fps_mode") + 1], "passthrough")
 
+    def test_encode_cmd_creates_the_gpu_device_for_the_vpp_path(self):
+        cmd = offline.encode_cmd("ff", ["-i", "ref.mkv"], "vpp", offline.CANDIDATES["base"], "o.h264")
+        i = cmd.index("-init_hw_device")
+        self.assertEqual(cmd[i:i + 4], ["-init_hw_device", "d3d11va=dx", "-filter_hw_device", "dx"])
+        self.assertLess(i, cmd.index("-i"))                                # 全局选项，在输入之前
+        self.assertTrue(cmd[cmd.index("-vf") + 1].startswith("format=bgra,hwupload,vpp_amf="))
+        self.assertEqual(cmd.count("-fps_mode"), 1)                        # 帧同步只写一次（encode_args 里不带）
+        self.assertNotIn("-init_hw_device", offline.encode_cmd("ff", ["-i", "r"], "cpu709", offline.CANDIDATES["base"], "o"))
+
     def test_ref_frames_cmd_counts_packets(self):
         self.assertEqual(offline.ref_frames_cmd("fp", "ref.mkv"),
                          ["fp", "-v", "error", "-select_streams", "v:0", "-count_packets",

@@ -32,7 +32,10 @@ COLOR_TAG_MATRIX = "h264_metadata=video_full_range_flag=0:matrix_coefficients=1"
 #   tail  ddagrab 后面的滤镜；
 #   color 画面配置消息里的 (色彩矩阵, 范围)：(1, 0) 是 BT.709 有限范围，(0, 0) 是「未指定」；
 #   tag   写进码流的色彩标记（码流滤镜），None 表示不标。标记必须和这条路径实际转出来的颜色一致，标错比不标更糟。
-Capture = collections.namedtuple("Capture", "tail color tag")
+#   pre   ffmpeg 输入之前要加的全局参数（显卡内的滤镜要先建好设备）；
+#   fps_mode  ffmpeg 的帧同步方式。None 是 ffmpeg 对裸码流输出的默认（按固定帧率补帧、丢帧）；
+#             "passthrough" 是截到几帧就编几帧，不补不丢。
+Capture = collections.namedtuple("Capture", "tail color tag pre fps_mode", defaults=((), None))
 CAPTURES = {
     # 第 1 步起一直在用：swscale 默认转成 BT.601 有限范围，协议里没有 601 的取值，所以不标
     "cpu": Capture("hwdownload,format=bgra,format=nv12", (0, 0), None),
@@ -47,6 +50,14 @@ CAPTURES = {
     # 不是默认：放视频时集成显卡 3D 引擎被占满，bgra 掉帧（原生 60 帧时每秒只出 24～53 帧，见 experiments 4.3）。
     # 留作可选（--capture bgra），不放视频、想省 CPU 时用
     "bgra": Capture("hwdownload,format=bgra", (1, 0), COLOR_TAG),
+    # 画面不出显存：ddagrab 的显卡帧直接交给 AMF 的转色滤镜（vpp_amf）转成 NV12，再给 h264_amf。
+    # 不下载到内存、不在 CPU 上转色。主控实测（2048×1536，-fps_mode passthrough）：静止每秒 60 张真实新画面、
+    # 间隔中位 15.6 ms，浏览器放视频时仍是 60 张；ffmpeg 约 0.3 核。同样条件下 cpu709 只有 35～39 张，
+    # 现在看到的「60 帧」有一半是 ffmpeg 按固定帧率补出来的重复帧（docs/notes/step2-m3-experiments.md 第 1 节）。
+    # 所以这条路径必须配 passthrough：补帧会把均匀的帧重新挤成一对一对。
+    # 滤镜里写明 BT.709 有限范围，码流照 cpu709 的办法打标记；实际转出来是不是这样由颜色关卡核（同一份记录第 2 节）
+    "vpp": Capture("vpp_amf=format=nv12:color_profile=bt709:out_color_range=studio", (1, 0), COLOR_TAG,
+                   ("-init_hw_device", "d3d11va=dx", "-filter_hw_device", "dx"), "passthrough"),
 }
 CAPTURE = "cpu709"    # 默认的截屏路径：放视频时出帧也稳在 60，颜色是标明的 BT.709（docs/notes/step2-m2-experiments.md 4.3、4.4）
 # 默认的编码参数，两种模式共用：High 档 CBR 25 Mbps，即离线筛选里的 high_25m 加上不跳帧、不填充
@@ -65,13 +76,23 @@ def path_color(capture=None):
 
 def capture_args(capture, output_idx, fps):
     """截屏那一段的命令行参数。"""
-    graph = f"ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse=0," + CAPTURES[capture].tail
-    return ["-fflags", "nobuffer", "-f", "lavfi", "-i", graph]
+    c = CAPTURES[capture]
+    graph = f"ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse=0," + c.tail
+    return ["-fflags", "nobuffer", *c.pre, "-f", "lavfi", "-i", graph]
+
+
+def sync_args(capture):
+    """这条路径的帧同步参数（输出选项，放在 -c:v 之前）；用 ffmpeg 默认时是空表。"""
+    mode = CAPTURES[capture].fps_mode
+    return ["-fps_mode", mode] if mode else []
 
 
 def file_filter(capture):
     """同一条转色路径用在文件或测试源输入上时 -vf 的值（不截屏；探测和离线筛选用）。"""
-    return CAPTURES[capture].tail.replace("hwdownload,", "", 1)
+    tail = CAPTURES[capture].tail
+    if tail.startswith("hwdownload,"):
+        return tail.replace("hwdownload,", "", 1)
+    return "format=bgra,hwupload," + tail   # 显卡内的路径：文件输入先上传成显卡帧（要配这条路径的 pre 参数）
 
 
 def encode_args(bitrate_m=15, enc_args=None, capture=None):
@@ -86,10 +107,11 @@ def encode_args(bitrate_m=15, enc_args=None, capture=None):
 
 def ffmpeg_cmd(ffmpeg, output_idx, fps=60, bitrate_m=15, capture=None, enc_args=None):
     # ddagrab 之后必须 hwdownload：显卡帧直接给 h264_amf 在这个 ffmpeg 上不通（SubmitInput error 18，见 step2-m2-probe.md）
+    # 例外是 vpp 路径：显卡帧先过 vpp_amf，出来的是 AMF 自己的帧，h264_amf 收
     # 不指定 capture 时走 CAPTURE（现在是 cpu709）：转色放在 CPU 上，不和浏览器、桌面合成抢显卡，放视频时不掉帧
     capture = CAPTURE if capture is None else capture
     return [ffmpeg, "-hide_banner", "-loglevel", "error", *capture_args(capture, output_idx, fps),
-            *encode_args(bitrate_m, enc_args, capture), "pipe:1"]
+            *sync_args(capture), *encode_args(bitrate_m, enc_args, capture), "pipe:1"]
 
 
 def parse_resolution(log):

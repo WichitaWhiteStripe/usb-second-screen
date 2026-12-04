@@ -45,7 +45,9 @@ def encode_cmd(ffmpeg, input_args, capture, enc_args, out_path):
     """用和实际截屏同一条转色路径（连同它的色彩标记），把文件输入编成 .h264。input_args 是 -i 及其前面的输入选项。"""
     # -fps_mode passthrough：输入有几帧就出几帧。不加的话 ffmpeg 对裸 h264 输出按固定帧率补帧
     # （参考片段截屏漏帧时 592 帧会被补成 600 帧），PSNR 按序号对就错位了
-    return [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", *input_args, "-vf", video.file_filter(capture),
+    # 显卡内的路径（vpp）要先建设备：它的 pre 参数是全局选项，放在输入之前
+    return [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", *video.CAPTURES[capture].pre, *input_args,
+            "-vf", video.file_filter(capture),
             "-fps_mode", "passthrough", *video.encode_args(enc_args=enc_args + _ALWAYS, capture=capture), out_path]
 
 

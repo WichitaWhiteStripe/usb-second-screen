@@ -59,14 +59,36 @@ class ModeAndCaptureTest(unittest.TestCase):
             self.assertEqual(video.path_color(), (0, 0))
             self.assertEqual(video.encode_args()[2:4], ["-rc", "cqp"])
 
-    def test_paths_are_the_three_that_work_and_never_draw_the_mouse(self):
-        self.assertEqual(sorted(video.CAPTURES), ["bgra", "cpu", "cpu709"])
-        for name in video.CAPTURES:
+    def test_paths_are_the_four_that_work_and_never_draw_the_mouse(self):
+        self.assertEqual(sorted(video.CAPTURES), ["bgra", "cpu", "cpu709", "vpp"])
+        for name in ("bgra", "cpu", "cpu709"):          # 下载到内存的三条：没有前置参数，用 ffmpeg 默认的帧同步
             with self.subTest(name):
                 args = video.capture_args(name, 2, 30)
                 self.assertEqual(args[:5], ["-fflags", "nobuffer", "-f", "lavfi", "-i"])
                 self.assertTrue(args[5].startswith("ddagrab=output_idx=2:framerate=30:draw_mouse=0,hwdownload,format=bgra"))
                 self.assertNotIn("device_idx", args[5])
+                self.assertEqual((video.CAPTURES[name].pre, video.CAPTURES[name].fps_mode), ((), None))
+                self.assertEqual(video.sync_args(name), [])
+                self.assertNotIn("-fps_mode", video.ffmpeg_cmd("f", 2, capture=name))
+
+    def test_vpp_path_stays_on_the_gpu_and_passes_frames_through(self):
+        cmd = video.ffmpeg_cmd("f", 1, capture="vpp")
+        # 建设备的两个全局参数在输入之前；滤镜图里没有 hwdownload；截到几帧编几帧
+        self.assertEqual(cmd[:13], ["f", "-hide_banner", "-loglevel", "error", "-fflags", "nobuffer",
+                                    "-init_hw_device", "d3d11va=dx", "-filter_hw_device", "dx", "-f", "lavfi", "-i"])
+        self.assertEqual(cmd[13], "ddagrab=output_idx=1:framerate=60:draw_mouse=0,"
+                                  "vpp_amf=format=nv12:color_profile=bt709:out_color_range=studio")
+        self.assertEqual(cmd[14:17], ["-fps_mode", "passthrough", "-c:v"])
+        self.assertNotIn("hwdownload", cmd[13])
+        self.assertEqual(video.capture_args("vpp", 3, 30)[-1].split(",")[0], "ddagrab=output_idx=3:framerate=30:draw_mouse=0")
+        self.assertEqual(video.sync_args("vpp"), ["-fps_mode", "passthrough"])
+        self.assertEqual((video.path_color("vpp"), video.CAPTURES["vpp"].tag), ((1, 0), video.COLOR_TAG))
+        self.assertEqual(cmd[-3:], ["-f", "h264", "pipe:1"])
+
+    def test_capture_entries_written_with_three_fields_still_work(self):
+        # 主控的临时脚本里有按三个字段写的 Capture(...)：前置参数和帧同步有默认值
+        c = video.Capture("hwdownload,format=bgra", (0, 0), None)
+        self.assertEqual((c.pre, c.fps_mode), ((), None))
 
     def test_colour_config_and_stream_tag_come_from_the_path_together(self):
         # 标了 BT.709 的路径，画面配置里也必须说 BT.709；没标的路径两头都是「未指定」
@@ -80,7 +102,7 @@ class ModeAndCaptureTest(unittest.TestCase):
         self.assertEqual(video.CAPTURES["cpu"].tag, None)          # 实际是 BT.601，不标
         self.assertEqual(video.CAPTURES["cpu709"].color, (1, 0))
         # bgra：AMF 实际转成 BT.709 有限范围，却自标全范围；必须用完整标记覆盖（探测记录、实验记录 3.2）
-        self.assertEqual(tuple(video.CAPTURES["bgra"]), ("hwdownload,format=bgra", (1, 0), video.COLOR_TAG))
+        self.assertEqual(tuple(video.CAPTURES["bgra"]), ("hwdownload,format=bgra", (1, 0), video.COLOR_TAG, (), None))
         self.assertEqual(video.ffmpeg_cmd("f", 0, capture="cpu709")[-6],
                          "h264_metadata=video_full_range_flag=0:colour_primaries=1:"
                          "transfer_characteristics=1:matrix_coefficients=1,dump_extra")
@@ -103,6 +125,9 @@ class ModeAndCaptureTest(unittest.TestCase):
         self.assertEqual(video.file_filter("cpu709"),
                          "format=bgra,scale=out_color_matrix=bt709:out_range=limited:threads=4,format=nv12")
         self.assertEqual(video.file_filter("bgra"), "format=bgra")
+        # 显卡内的路径：文件输入先转成 BGRA 再上传成显卡帧，后面和截屏时一样
+        self.assertEqual(video.file_filter("vpp"),
+                         "format=bgra,hwupload,vpp_amf=format=nv12:color_profile=bt709:out_color_range=studio")
 
     def test_encode_args_end_with_the_container_and_no_output(self):
         self.assertEqual(video.encode_args()[-2:], ["-f", "h264"])
