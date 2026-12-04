@@ -186,8 +186,9 @@ final class ViewController: UIViewController, ServerDelegate {
         resendResumeIfStuck(now)
         // 按刷新节拍显示：这个周期取最旧的一帧交给图层，最多一帧。这一轮的首帧也从这里出（它会把 roundStarting 放下）
         var shown = 0
-        let next = pacer.pop()
-        // 队列长期多垫着一帧时裁掉的最旧那帧：没显示，回报 0，不参与亮度探测
+        // 只取「到得够早、算这一拍」的帧：分界线由最近到达时刻在刷新周期里的位置定（见 FramePacer）
+        let next = pacer.pop(vsync: now, period: link.duration)
+        // 长期落后一帧时裁掉的最旧那帧：没显示，回报 0，不参与亮度探测
         if let old = next.trimmed { report(old.out, tPresent: 0, probe: false) }
         if let p = next.frame { present(p); shown = 1 }
         if roundStarting {
@@ -250,7 +251,10 @@ final class ViewController: UIViewController, ServerDelegate {
         fields["dropped"] = s.dropped + q.lateDrop                       // 排队超深丢掉的也算丢帧
         fields["queue_max"] = q.queueMax                                 // 这一秒等着显示的帧最多排了几帧
         fields["late_drop"] = q.lateDrop                                 // 这一秒因排队超深丢掉的帧数
-        fields["queue_avg"] = (q.queueAvg * 100).rounded() / 100         // 这一秒各周期取帧前排着几帧，平均
+        fields["queue_avg"] = (q.queueAvg * 100).rounded() / 100         // 这一秒各周期取帧前该这一拍显示的帧数，平均
+        // 帧到达时刻在刷新周期里的位置（圆周均值）和这一拍的分界线（刷新时刻往前多少毫秒）；还没学好时不带这两个键
+        if let v = q.phaseMs { fields["phase_ms"] = (v * 10).rounded() / 10 }
+        if let v = q.cutMs { fields["cut_ms"] = (v * 10).rounded() / 10 }
         fields["last_error"] = s.lastError
         fields["thermal"] = ProcessInfo.processInfo.thermalState.rawValue  // 0 正常、1 偏热、2 严重、3 危急
         if !s.vtMatrix.isEmpty { fields["vt_matrix"] = s.vtMatrix }      // 解码器自己标的色彩矩阵，核对颜色用
@@ -284,7 +288,7 @@ final class ViewController: UIViewController, ServerDelegate {
             let p = Pending(out: out, sample: sb)
             if ViewController.pacedDisplay {
                 // 排队等下一个刷新周期；超深被挤掉的那帧没显示过，回报 0，也不参与亮度探测
-                if let old = self.pacer.push(p) { self.report(old.out, tPresent: 0, probe: false) }
+                if let old = self.pacer.push(p, at: CACurrentMediaTime()) { self.report(old.out, tPresent: 0, probe: false) }
             } else {
                 self.present(p)
             }
