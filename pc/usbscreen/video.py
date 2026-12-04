@@ -18,8 +18,10 @@ GOP = 1000000  # 不发周期关键帧：完整帧只在编码器（重）启动
 
 
 Mode = collections.namedtuple("Mode", "name width height fps scale")
-# 两种模式（规格 7.2）：smooth 是 1600×1200 的 60 帧，native 是 iPad 原生 2048×1536 的 30 帧。scale 是建议的 Windows 缩放
-MODES = {"smooth": Mode("smooth", 1600, 1200, 60, 150), "native": Mode("native", 2048, 1536, 30, 200)}
+# 两种模式（规格 7.2）：smooth 是 1600×1200 的 60 帧，native 是 iPad 原生 2048×1536，也是 60 帧
+# （规格原定 30 帧；实测 iPad Air 1 能解原生 60 帧、电脑走 cpu709 路径出帧稳在 60，见 docs/notes/step2-m2-experiments.md 第 4 节）。
+# scale 是这种模式配的 Windows 缩放：本次启动会切分辨率时，程序把虚拟屏的缩放一并设成它（display.ensure_scale）
+MODES = {"smooth": Mode("smooth", 1600, 1200, 60, 150), "native": Mode("native", 2048, 1536, 60, 200)}
 
 # 写进码流的色彩标记（BT.709、有限范围）。COLOR_TAG_MATRIX 只标范围和矩阵，不标原色和传递函数（灰阶对不上时的退路）
 COLOR_TAG = ("h264_metadata=video_full_range_flag=0:colour_primaries=1:"
@@ -34,15 +36,20 @@ Capture = collections.namedtuple("Capture", "tail color tag")
 CAPTURES = {
     # 第 1 步起一直在用：swscale 默认转成 BT.601 有限范围，协议里没有 601 的取值，所以不标
     "cpu": Capture("hwdownload,format=bgra,format=nv12", (0, 0), None),
-    # 同样在 CPU 上转，但写明 BT.709 有限范围（实测色条偏差 0）
-    "cpu709": Capture("hwdownload,format=bgra,scale=out_color_matrix=bt709:out_range=limited,format=nv12",
+    # 同样在 CPU 上转，但写明 BT.709 有限范围（实测色条偏差 0）。threads=4：转色分 4 个线程做，
+    # 原生 60 帧放视频时 ffmpeg 从约 1.8 核降到约 1.2 核，出帧一样稳（docs/notes/step2-m2-experiments.md 4.3）
+    "cpu709": Capture("hwdownload,format=bgra,scale=out_color_matrix=bt709:out_range=limited:threads=4,format=nv12",
                       (1, 0), COLOR_TAG),
-    # BGRA 直接给 h264_amf，转色在 AMF 里做（省 CPU）。它转成什么矩阵和范围要实测，测出来之前不标
-    # （color、tag 由里程碑 2 任务 7 的结论填，见 docs/notes/step2-m2-probe.md）
-    "bgra": Capture("hwdownload,format=bgra", (0, 0), None),
+    # BGRA 直接给 h264_amf，转色在 AMF 里（显卡上）做，静止和轻负载时每帧 CPU 约为 cpu709 的一半。
+    # 实测 AMF 转成的是 BT.709 有限范围，却在码流里自标成全范围，而且不理 -color_range 那几个参数：
+    # 所以必须带完整的 COLOR_TAG 把错标覆盖掉（docs/notes/step2-m2-probe.md 末两节）；
+    # 带标记后 iPad 回传色条偏差 1，截图色条每通道差 ≤ 3、灰阶每级差 ≤ 1（docs/notes/step2-m2-experiments.md 3.2）。
+    # 不是默认：放视频时集成显卡 3D 引擎被占满，bgra 掉帧（原生 60 帧时每秒只出 24～53 帧，见 experiments 4.3）。
+    # 留作可选（--capture bgra），不放视频、想省 CPU 时用
+    "bgra": Capture("hwdownload,format=bgra", (1, 0), COLOR_TAG),
 }
-CAPTURE = "cpu"       # 默认的截屏路径
-ENC_ARGS = None       # 默认的编码参数；None 表示下面 encode_args 里按 bitrate_m 拼的那一组
+CAPTURE = "cpu709"    # 默认的截屏路径：放视频时出帧也稳在 60，颜色是标明的 BT.709（docs/notes/step2-m2-experiments.md 4.3、4.4）
+ENC_ARGS = None       # 默认的编码参数；None 表示下面 encode_args 里按 bitrate_m 拼的那一组（里程碑 2 没有换：实验里试的 8 Mbps、CAVLC 都没有帮助，同一文件第 1.1 节）
 
 
 def path_color(capture=None):
@@ -73,6 +80,7 @@ def encode_args(bitrate_m=15, enc_args=None, capture=None):
 
 def ffmpeg_cmd(ffmpeg, output_idx, fps=60, bitrate_m=15, capture=None, enc_args=None):
     # ddagrab 之后必须 hwdownload：显卡帧直接给 h264_amf 在这个 ffmpeg 上不通（SubmitInput error 18，见 step2-m2-probe.md）
+    # 不指定 capture 时走 CAPTURE（现在是 cpu709）：转色放在 CPU 上，不和浏览器、桌面合成抢显卡，放视频时不掉帧
     capture = CAPTURE if capture is None else capture
     return [ffmpeg, "-hide_banner", "-loglevel", "error", *capture_args(capture, output_idx, fps),
             *encode_args(bitrate_m, enc_args, capture), "pipe:1"]

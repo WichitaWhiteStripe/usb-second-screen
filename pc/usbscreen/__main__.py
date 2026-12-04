@@ -42,6 +42,28 @@ def _scale_note(mode, rect):
     return f"，缩放 {scale}%（{mode.name} 模式建议 {mode.scale}%，在「设置 → 系统 → 屏幕」里改）"
 
 
+def _set_scale(display, mode):
+    """把虚拟屏的缩放设成这种模式配的值（只在本次启动会切分辨率时调）。改了返回 True；设不成只记一行，不影响运行。"""
+    try:
+        return display.ensure_scale(mode.scale, log)
+    except Exception as e:
+        log(f"没能把虚拟屏的缩放设成 {mode.scale}%：{e}（不影响运行；要改就在「设置 → 系统 → 屏幕」里手动改）")
+        return False
+
+
+def _display_hint(mode):
+    """找不到屏时附在「重试」行后面的一段：虚拟屏现在的分辨率和该怎么办。读不到、或分辨率本来就对，返回空串。"""
+    try:
+        from . import display
+        cur = display.find_virtual()[1][:2]
+    except Exception:
+        return ""
+    if cur == (mode.width, mode.height):
+        return ""
+    return (f"（虚拟屏现在是 {cur[0]}x{cur[1]}，不是 {mode.name} 要的 {mode.width}x{mode.height}；"
+            f"请在显示设置里把虚拟屏改成 {mode.width}x{mode.height}）")
+
+
 def _no_hook(rect, on_move, stop, on_delay=None, on_cb_us=None):
     stop.wait()  # 回放实验不发光标
 
@@ -62,7 +84,6 @@ def supervise(a, rect=None, probe=None, stop=None, replay=None):
     enc_args = shlex.split(a.enc_args) if getattr(a, "enc_args", None) else None
     width, height = mode.width, mode.height
     switch = getattr(a, "switch", False)  # 只有真正要推画面的子命令才改显示模式
-    hint = ""  # 切不成时附在「重试」行后面：虚拟屏现在的分辨率和可行的办法
 
     out = None
     if replay is not None:
@@ -80,8 +101,10 @@ def supervise(a, rect=None, probe=None, stop=None, replay=None):
                 switch = False  # 每次启动只主动切一次：切不成也不再试，之后的重试只找屏，免得反复折腾使用者的屏幕
                 from . import display
                 try:
-                    if display.ensure_mode(width, height, log):
-                        rect = None                   # 分辨率变了，原来的桌面矩形作废
+                    changed = display.ensure_mode(width, height, log)
+                    changed = _set_scale(display, mode) or changed  # 分辨率到位了才设缩放；切不成（上一行抛错）就不碰
+                    if changed:
+                        rect = None                   # 分辨率或缩放变了，原来的桌面矩形作废
                         stop.wait(DISPLAY_SETTLE_S)   # 等桌面重新排好再找屏
                 except RuntimeError as e:
                     log(f"{e}；本次启动不再尝试切分辨率，按现在的分辨率找屏，找不到每 {SCREEN_RETRY_S:g} 秒重试")
@@ -94,16 +117,13 @@ def supervise(a, rect=None, probe=None, stop=None, replay=None):
                         log(f"虚拟屏现在是 {cur[0]}x{cur[1]}，按 {other.name} 模式运行"
                             f"（想用 {mode.name} 请在显示设置里把虚拟屏改成 {width}x{height}）")
                         mode, width, height, rect = other, other.width, other.height, None
-                    elif cur is not None:
-                        hint = (f"（虚拟屏现在是 {cur[0]}x{cur[1]}，不是 {mode.name} 要的 {width}x{height}；"
-                                "可改用 --mode native/smooth --keep-display）")
             out = video.find_output(a.ffmpeg, width, height)
             if rect is None:
                 from . import cursor
                 rect = cursor.monitor_rect(width, height)
         except RuntimeError as e:
             out = None
-            log(f"{e}，每 {SCREEN_RETRY_S:g} 秒重试{hint}")
+            log(f"{e}，每 {SCREEN_RETRY_S:g} 秒重试{_display_hint(mode)}")  # 带不带 --keep-display 都写明虚拟屏现在是多少
             stop.wait(SCREEN_RETRY_S)
     if stop.is_set():
         return
@@ -293,8 +313,8 @@ def main(argv=None):
     ap.add_argument("--paths", action="store_true", help="offline：不筛编码参数，改为逐条试截屏到编码器的转色路径")
     ap.add_argument("--ffmpeg", default=r"bin\ffmpeg.exe")
     ap.add_argument("--mode", choices=["smooth", "native"], default=DEFAULT_MODE,
-                    help="smooth：1600×1200 的 60 帧；native：iPad 原生 2048×1536 的 30 帧")
-    ap.add_argument("--keep-display", action="store_true", help="不切换虚拟屏的分辨率（分辨率不对就等着）")
+                    help="smooth：1600×1200 的 60 帧；native：iPad 原生 2048×1536 的 60 帧")
+    ap.add_argument("--keep-display", action="store_true", help="不切换虚拟屏的分辨率、也不改它的缩放（分辨率不对就等着）")
     ap.add_argument("--capture", choices=sorted(video.CAPTURES), help="截屏到编码器的路径（实验用，默认见 video.CAPTURE）")
     ap.add_argument("--enc-args", help='替换默认编码参数（实验用），例如 "-usage ultralowlatency -rc cbr -b:v 15M"')
     ap.add_argument("--scale", type=int, help="measure chart：虚拟屏的 Windows 缩放百分比（不写就读系统当前值）")
@@ -339,7 +359,8 @@ def main(argv=None):
     if a.switch and a.command == "measure" and a.arg in ("latency", "fidelity"):
         # 自己推画面的测量：先把虚拟屏切到这种模式的分辨率，窗口才能按它铺满
         try:
-            if display.ensure_mode(mode.width, mode.height, log):
+            changed = display.ensure_mode(mode.width, mode.height, log)
+            if _set_scale(display, mode) or changed:
                 time.sleep(DISPLAY_SETTLE_S)
         except RuntimeError as e:
             log(f"{e}；本次启动不再尝试切分辨率")

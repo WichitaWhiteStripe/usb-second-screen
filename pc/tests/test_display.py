@@ -37,6 +37,52 @@ class FakeUser32:
                                  [(1600, 1200, 60), (2048, 1536, 60), (2048, 1536, 60)]])
         self.devices.append(["\\\\.\\DISPLAY9", "Virtual Display Driver", 0x0, (0, 0, 0), []])  # 没接入桌面
         self.test_result, self.change_result, self.sticks, self.changes = test_result, change_result, sticks, []
+        # 缩放（DisplayConfig 那一套接口）：每块屏 [最小偏移, 当前偏移, 最大偏移]，相对各自的推荐档位。
+        # 内屏推荐 150%、可选 100～175%、现在 150%；虚拟屏推荐 100%、可选 100～250%、现在 150%
+        self.scales = {"\\\\.\\DISPLAY1": [-2, 0, 1], "\\\\.\\DISPLAY6": [0, 2, 6], "\\\\.\\DISPLAY9": [0, 0, 6]}
+        self.query_result = self.get_result = self.set_result = 0
+        self.scale_sticks, self.scale_sets, self.scale_reads = True, [], []
+
+    ADAPTER = 0x1234
+
+    def _active(self):
+        return [d[0] for d in self.devices if d[2] & 0x1]
+
+    def GetDisplayConfigBufferSizes(self, flags, n_paths, n_modes):
+        assert flags == 2                # QDC_ONLY_ACTIVE_PATHS
+        self._obj(n_paths).value, self._obj(n_modes).value = len(self._active()), 2 * len(self._active())
+        return self.query_result
+
+    def QueryDisplayConfig(self, flags, n_paths, paths, n_modes, modes, _topology):
+        assert flags == 2 and len(paths) == len(self._active()) and len(modes) == 2 * len(self._active())
+        for i in range(len(paths)):
+            paths[i].sourceInfo.adapterId.LowPart, paths[i].sourceInfo.id = self.ADAPTER, i
+        return self.query_result
+
+    def _packet(self, ref, kind):
+        pkt = self._obj(ref)
+        assert pkt.header.size == ctypes.sizeof(pkt) and pkt.header.adapterId.LowPart == self.ADAPTER
+        assert isinstance(pkt, kind), type(pkt)
+        return pkt, self._active()[pkt.header.id]
+
+    def DisplayConfigGetDeviceInfo(self, ref):
+        if self._obj(ref).header.type == 1:                 # 取这条路径的 GDI 设备名
+            pkt, name = self._packet(ref, display._SourceName)
+            pkt.viewGdiDeviceName = name
+            return 0
+        assert self._obj(ref).header.type == -3             # 读缩放
+        pkt, name = self._packet(ref, display._ScaleGet)
+        self.scale_reads.append(name)
+        pkt.minRel, pkt.curRel, pkt.maxRel = self.scales[name]
+        return self.get_result
+
+    def DisplayConfigSetDeviceInfo(self, ref):
+        assert self._obj(ref).header.type == -4             # 设缩放
+        pkt, name = self._packet(ref, display._ScaleSet)
+        self.scale_sets.append((name, pkt.rel))
+        if self.set_result == 0 and self.scale_sticks:
+            self.scales[name][1] = pkt.rel
+        return self.set_result
 
     @staticmethod
     def _obj(ref):
@@ -194,6 +240,104 @@ class EnsureModeTest(unittest.TestCase):
         self.assertEqual(logs, [])
 
 
+class ScaleTest(unittest.TestCase):
+    """读 / 设某块屏的缩放。全部用假的 user32：真的设置接口在测试里一次都不调。"""
+
+    def test_get_scale_reads_current_recommended_and_allowed(self):
+        u = FakeUser32()
+        self.assertEqual(display.get_scale(VIRT, u), (150, 100, [100, 125, 150, 175, 200, 225, 250]))
+        self.assertEqual(display.get_scale(REAL, u), (150, 150, [100, 125, 150, 175]))
+        self.assertEqual(u.scale_sets, [])
+
+    def test_get_scale_errors_are_runtime_errors(self):
+        u = FakeUser32()
+        with self.assertRaises(RuntimeError) as c:
+            display.get_scale("\\\\.\\DISPLAY42", u)
+        self.assertIn("DISPLAY42", str(c.exception))
+        u.get_result = 87
+        with self.assertRaises(RuntimeError) as c:
+            display.get_scale(VIRT, u)
+        self.assertIn("读不到", str(c.exception))
+        u = FakeUser32()
+        u.query_result = 5
+        with self.assertRaises(RuntimeError):
+            display.get_scale(VIRT, u)
+        u = FakeUser32()
+        u.scales[VIRT] = [-11, 3, 5]                                   # 推荐档位落在档位表外面：不认识，不硬算
+        with self.assertRaises(RuntimeError):
+            display.get_scale(VIRT, u)
+
+    def test_ensure_scale_sets_only_the_virtual_display_and_logs_how_to_undo(self):
+        u, logs = FakeUser32(), []
+        self.assertTrue(display.ensure_scale(200, logs.append, u))
+        self.assertEqual(u.scale_sets, [(VIRT, 4)])                    # 200% 是从推荐档位（100%）往上数第 4 档
+        self.assertEqual(u.scales[REAL], [-2, 0, 1])                   # 别的屏一个字段都没动
+        self.assertNotIn(REAL, u.scale_reads)                          # 连读都没读
+        self.assertEqual(len(logs), 1)
+        self.assertIn(f"虚拟屏 {VIRT} 的缩放从 150% 改为 200%", logs[0])
+        self.assertIn("改回 150%", logs[0])
+        self.assertEqual(display.get_scale(VIRT, u)[0], 200)
+
+    def test_offset_is_relative_to_the_recommended_step(self):
+        u = FakeUser32()
+        u.scales[VIRT] = [-2, 2, 2]                                    # 推荐 150%，可选 100～200%，现在 200%
+        self.assertTrue(display.ensure_scale(150, lambda m: None, u))
+        self.assertEqual(u.scale_sets, [(VIRT, 0)])
+        self.assertTrue(display.ensure_scale(100, lambda m: None, u))
+        self.assertEqual(u.scale_sets[-1], (VIRT, -2))
+
+    def test_scale_already_right_changes_nothing(self):
+        u, logs = FakeUser32(), []
+        self.assertFalse(display.ensure_scale(150, logs.append, u))
+        self.assertEqual((u.scale_sets, logs), ([], []))
+
+    def test_scale_outside_what_the_display_offers_is_refused(self):
+        u = FakeUser32()
+        for pct in (300, 110):                                         # 300% 超出可选范围；110% 不是系统的档位
+            with self.assertRaises(RuntimeError) as c:
+                display.ensure_scale(pct, lambda m: None, u)
+            self.assertIn(f"{pct}%", str(c.exception))
+            self.assertIn("100、125、150、175、200、225、250", str(c.exception))
+        self.assertEqual(u.scale_sets, [])
+
+    def test_virtual_display_as_the_only_display_keeps_its_scale(self):
+        for u in (FakeUser32(real=False), FakeUser32(unreadable=[REAL])):
+            logs = []
+            with self.assertRaises(RuntimeError) as c:
+                display.ensure_scale(200, logs.append, u)
+            self.assertIn("虚拟屏是唯一一块屏", str(c.exception))
+            self.assertEqual((u.scale_sets, u.scale_reads, logs), ([], [], []))
+
+    def test_no_or_two_virtual_displays_never_set_anything(self):
+        two = FakeUser32()
+        two.devices[2][2], two.devices[2][3] = 0x1, (1024, 768, 60)
+        for u in (FakeUser32(virtual=False), two):
+            with self.assertRaises(RuntimeError):
+                display.ensure_scale(200, lambda m: None, u)
+            self.assertEqual(u.scale_sets, [])
+
+    def test_refused_set_raises(self):
+        u, logs = FakeUser32(), []
+        u.set_result = 5
+        with self.assertRaises(RuntimeError) as c:
+            display.ensure_scale(200, logs.append, u)
+        self.assertIn("DisplayConfigSetDeviceInfo 返回 5", str(c.exception))
+        self.assertEqual(logs, [])
+
+    def test_set_that_reports_success_but_did_not_take_effect_raises(self):
+        u, logs = FakeUser32(), []
+        u.scale_sticks = False
+        with self.assertRaises(RuntimeError) as c:
+            display.ensure_scale(200, logs.append, u)
+        self.assertIn("仍是 150%", str(c.exception))
+        self.assertEqual(logs, [])
+
+    def test_structure_sizes(self):  # 这几个结构只用定宽整数，哪个平台都一样大；设备名那个含 wchar，只在 Windows 上比
+        self.assertEqual(ctypes.sizeof(display._PathInfo), 72)
+        self.assertEqual(ctypes.sizeof(display._ModeInfo), 64)
+        self.assertEqual((ctypes.sizeof(display._ScaleGet), ctypes.sizeof(display._ScaleSet)), (32, 24))
+
+
 class FakeWindll:
     """假的 ctypes.windll：只够 scale_percent 用。记下调用顺序；没设 DPI 感知时像真系统一样报 96。"""
 
@@ -247,6 +391,17 @@ class RealEnumerationTest(unittest.TestCase):
         if scale is not None:
             self.assertIsInstance(scale, int)
             self.assertTrue(100 <= scale <= 500, scale)
+
+    def test_reading_the_scale_of_the_virtual_display(self):  # 只读：QueryDisplayConfig + DisplayConfigGetDeviceInfo
+        self.assertEqual(ctypes.sizeof(display._SourceName), 84)
+        try:
+            name = display.find_virtual()[0]
+        except RuntimeError:
+            self.skipTest("这台机器上没有虚拟屏")
+        current, recommended, allowed = display.get_scale(name)
+        self.assertIn(current, allowed)
+        self.assertIn(recommended, allowed)
+        self.assertTrue(set(allowed) <= set(display.SCALE_STEPS), allowed)
 
 
 if __name__ == "__main__":

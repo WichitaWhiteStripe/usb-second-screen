@@ -165,6 +165,18 @@ class ModeAwareSummaryTest(unittest.TestCase):
         self.assertIn("模式（日志里出现过的）: native 2048x1536 30 帧", text)
         self.assertIn("每两个刷新周期恰好一帧的占比（30 帧模式看这项）: 0.85", text)
 
+    def test_two_tick_ratio_is_none_when_no_mode_in_the_log_is_30_fps(self):
+        # 60 帧会话里「隔一个周期来一帧」只是偶然的卡顿，算成占比会误导；日志里有 30 帧的模式（含回放）才算
+        log = [l.replace("30 帧", "60 帧") for l in self.LOG]
+        s = measure.summarize_log(log)
+        self.assertEqual(s["mode"], "native 2048x1536 60 帧")
+        self.assertIsNone(s["two_tick_ratio"])
+        self.assertIn("每两个刷新周期恰好一帧的占比（30 帧模式看这项）: None", measure.format_summary(s))
+        replay = ["15:00:00.000 模式 replay：2048x1536，30 帧"] + self.LOG[1:3]
+        self.assertEqual(measure.summarize_log(replay)["two_tick_ratio"], 0.85)
+        mixed = log[:1] + replay                       # 出现过 30 帧的模式就算（不按秒拆）
+        self.assertEqual(measure.summarize_log(mixed)["two_tick_ratio"], 0.85)
+
     def test_old_log_has_no_mode_and_no_two_tick_ratio(self):
         s = measure.summarize_log(["15:00:01.000 iPad {'decode_fps': 60, 'ticks0': 0, 'ticks1': 60, 'ticks2p': 0}"])
         self.assertIsNone(s["mode"])

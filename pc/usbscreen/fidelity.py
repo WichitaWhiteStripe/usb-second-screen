@@ -28,7 +28,7 @@ def blocks(w, h):
     """要回传的几块，画面坐标 (x, y, 宽, 高)，都是偶数且不超过回传上限。"""
     r = measure_ui.chart_regions(w, h)
     side = min(256, (r["hlines"][2] - 32) // 2 * 2, (r["hlines"][3] - 32) // 2 * 2)
-    out = {k: (r[k][0] + 16, 16, side, side) for k in ("hlines", "vlines", "checker")}
+    out = {k: ((r[k][0] + 16) // 2 * 2, 16, side, side) for k in ("hlines", "vlines", "checker")}  # 宽度的四分之一可能是奇数
     out["text"] = (0, r["text"][1] // 2 * 2, min(512, w // 2 * 2), 256)
     bars_mid = (r["bars"][1] + r["bars"][3]) // 2 // 2 * 2
     out["bars"] = (0, bars_mid - 16, min(w // 2 * 2, protocol.READBACK_MAX_PIXELS // 32), 32)

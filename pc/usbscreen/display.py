@@ -1,10 +1,13 @@
-"""虚拟屏的显示模式：查当前分辨率、列出驱动提供的模式、切换分辨率、读缩放比例。只在 Windows 上能用。
+"""虚拟屏的显示模式：查当前分辨率、列出驱动提供的模式、切换分辨率、读缩放比例、设缩放比例。只在 Windows 上能用。
 
 切换用 ChangeDisplaySettingsExW，不需要管理员权限；前提是驱动的模式表里有这个分辨率。
 切之前先让系统试一遍（CDS_TEST），切之后重新读一遍确认真的变了，哪一步不对都报错，并写明虚拟屏现在是什么分辨率；
 虚拟屏是唯一一块屏时不自动切（切坏了就看不到任何画面）。这几类「没切成」的报错带 --keep-display 的提示；
 找不到虚拟屏、找到不止一块、模式表里没有、读不到当前模式这几类不带（那不是手动切一下能绕开的）
 （Virtual Display Driver 的模式表在 C:\\VirtualDisplayDriver\\vdd_settings.xml，本程序不改它）。
+缩放（「设置 → 系统 → 屏幕」里「缩放」那一项）用 DisplayConfigGetDeviceInfo / DisplayConfigSetDeviceInfo 的类型 -3 / -4 读和设：
+系统设置自己用的就是它，但微软没有公开文档；值是「相对这块屏推荐档位的偏移」，档位表见 SCALE_STEPS。
+只动虚拟屏，别的屏不读也不写；虚拟屏是唯一一块屏时同样不动；设完重新读一遍确认。
 导入本模块不碰 Windows 接口（WSL 上也能导入），调用时才取 user32。
 """
 import ctypes
@@ -36,6 +39,52 @@ class DEVMODEW(ctypes.Structure):
                 ("dmDisplayFrequency", wt.DWORD), ("dmICMMethod", wt.DWORD), ("dmICMIntent", wt.DWORD),
                 ("dmMediaType", wt.DWORD), ("dmDitherType", wt.DWORD), ("dmReserved1", wt.DWORD),
                 ("dmReserved2", wt.DWORD), ("dmPanningWidth", wt.DWORD), ("dmPanningHeight", wt.DWORD)]
+
+
+SCALE_STEPS = (100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500)  # Windows 缩放的全部档位（百分比）
+_QDC_ONLY_ACTIVE_PATHS = 2
+_DC_SOURCE_NAME, _DC_GET_SCALE, _DC_SET_SCALE = 1, -3, -4  # DISPLAYCONFIG_DEVICE_INFO_TYPE；后两个没有公开
+
+
+# 下面几个结构只用定宽整数（wintypes 的 LONG、BOOL 在 Linux 上是 8 字节，而且没有 UINT32）
+class _LUID(ctypes.Structure):
+    _fields_ = [("LowPart", ctypes.c_uint32), ("HighPart", ctypes.c_int32)]
+
+
+class _DcHeader(ctypes.Structure):       # DISPLAYCONFIG_DEVICE_INFO_HEADER
+    _fields_ = [("type", ctypes.c_int32), ("size", ctypes.c_uint32), ("adapterId", _LUID), ("id", ctypes.c_uint32)]
+
+
+class _SourceName(ctypes.Structure):     # DISPLAYCONFIG_SOURCE_DEVICE_NAME
+    _fields_ = [("header", _DcHeader), ("viewGdiDeviceName", wt.WCHAR * 32)]
+
+
+class _ScaleGet(ctypes.Structure):       # 类型 -3：可选范围和当前值，都是相对推荐档位的偏移
+    _fields_ = [("header", _DcHeader), ("minRel", ctypes.c_int32), ("curRel", ctypes.c_int32), ("maxRel", ctypes.c_int32)]
+
+
+class _ScaleSet(ctypes.Structure):       # 类型 -4：要设成的偏移
+    _fields_ = [("header", _DcHeader), ("rel", ctypes.c_int32)]
+
+
+class _PathSource(ctypes.Structure):
+    _fields_ = [("adapterId", _LUID), ("id", ctypes.c_uint32), ("modeInfoIdx", ctypes.c_uint32),
+                ("statusFlags", ctypes.c_uint32)]
+
+
+class _PathTarget(ctypes.Structure):
+    _fields_ = [("adapterId", _LUID), ("id", ctypes.c_uint32), ("modeInfoIdx", ctypes.c_uint32),
+                ("outputTechnology", ctypes.c_uint32), ("rotation", ctypes.c_uint32), ("scaling", ctypes.c_uint32),
+                ("refreshNum", ctypes.c_uint32), ("refreshDen", ctypes.c_uint32), ("scanLineOrdering", ctypes.c_uint32),
+                ("targetAvailable", ctypes.c_int32), ("statusFlags", ctypes.c_uint32)]
+
+
+class _PathInfo(ctypes.Structure):       # DISPLAYCONFIG_PATH_INFO
+    _fields_ = [("sourceInfo", _PathSource), ("targetInfo", _PathTarget), ("flags", ctypes.c_uint32)]
+
+
+class _ModeInfo(ctypes.Structure):       # DISPLAYCONFIG_MODE_INFO；内容用不到，只要大小对
+    _fields_ = [("infoType", ctypes.c_uint32), ("id", ctypes.c_uint32), ("adapterId", _LUID), ("data", ctypes.c_byte * 48)]
 
 
 def decide(current, modes, width, height, hz=60):
@@ -111,6 +160,12 @@ def find_virtual(user32=None):
     return name, current, modes
 
 
+def _has_other_display(user32, name):
+    """除了 name 之外还有没有能看的屏：改坏了要靠它改回去。读不到模式的屏、镜像驱动不算数。"""
+    return any(n != name and mode[:2] != (0, 0) and not flags & _MIRRORING
+               for n, _adapter, flags, mode in _attached(user32))
+
+
 def ensure_mode(width, height, log, user32=None):
     """让虚拟屏处在 width×height；已经是就不动。切了返回 True。
 
@@ -123,8 +178,7 @@ def ensure_mode(width, height, log, user32=None):
     if target is None:
         return False
     hint = "可以在「设置 → 系统 → 屏幕」里手动把虚拟屏改成这个分辨率，再加 --keep-display 启动"
-    if not any(n != name and mode[:2] != (0, 0) and not flags & _MIRRORING      # 切坏了没有别的屏可以用来改回去；
-               for n, _adapter, flags, mode in _attached(user32)):              # 读不到模式的屏、镜像驱动不算数
+    if not _has_other_display(user32, name):
         raise RuntimeError("虚拟屏是唯一一块屏，自动切分辨率可能让你看不到任何画面，已跳过；"
                            "请接上/打开内屏后再试，或用 --keep-display 并在显示设置里手动切")
     dm = _mode()
@@ -147,6 +201,71 @@ def ensure_mode(width, height, log, user32=None):
         raise RuntimeError(f"系统说切换成功，但虚拟屏仍是 {now[0]}x{now[1]}，不是 {width}x{height}。{hint}")
     log(f"虚拟屏 {name} 从 {current[0]}x{current[1]}@{current[2]} 切到 {now[0]}x{now[1]}@{now[2]}。"
         f"要恢复：用另一种模式启动本程序，或在「设置 → 系统 → 屏幕」里把这块屏改回 {current[0]}x{current[1]}")
+    return True
+
+
+def _scale_source(user32, name):
+    """GDI 设备名（\\\\.\\DISPLAYn）→ DisplayConfig 里这块屏的 (适配器号, 源号)。只读。"""
+    n_paths, n_modes = ctypes.c_uint32(), ctypes.c_uint32()
+    if user32.GetDisplayConfigBufferSizes(_QDC_ONLY_ACTIVE_PATHS, ctypes.byref(n_paths), ctypes.byref(n_modes)):
+        raise RuntimeError("读不到显示配置（GetDisplayConfigBufferSizes 失败）")
+    paths, modes = (_PathInfo * n_paths.value)(), (_ModeInfo * n_modes.value)()
+    if user32.QueryDisplayConfig(_QDC_ONLY_ACTIVE_PATHS, ctypes.byref(n_paths), paths, ctypes.byref(n_modes), modes, None):
+        raise RuntimeError("读不到显示配置（QueryDisplayConfig 失败）")
+    for path in paths[:n_paths.value]:
+        sn = _SourceName()
+        sn.header.type, sn.header.size = _DC_SOURCE_NAME, ctypes.sizeof(_SourceName)
+        sn.header.adapterId, sn.header.id = path.sourceInfo.adapterId, path.sourceInfo.id
+        if user32.DisplayConfigGetDeviceInfo(ctypes.byref(sn)) == 0 and sn.viewGdiDeviceName == name:
+            return path.sourceInfo.adapterId, path.sourceInfo.id
+    raise RuntimeError(f"显示配置里找不到 {name}")
+
+
+def _read_scale(user32, name, source):
+    """返回 (当前百分比, 推荐百分比, 可选百分比列表, 推荐档位在 SCALE_STEPS 里的下标)。"""
+    g = _ScaleGet()
+    g.header.type, g.header.size, (g.header.adapterId, g.header.id) = _DC_GET_SCALE, ctypes.sizeof(_ScaleGet), source
+    if user32.DisplayConfigGetDeviceInfo(ctypes.byref(g)):
+        raise RuntimeError(f"读不到 {name} 的缩放")
+    rec = -g.minRel  # 可选范围从 100% 起，所以最小偏移的相反数就是推荐档位的下标
+    if not (g.minRel <= g.curRel <= g.maxRel and 0 <= rec and rec + g.maxRel < len(SCALE_STEPS)):
+        raise RuntimeError(f"{name} 的缩放读出来对不上档位表（偏移 最小 {g.minRel}、当前 {g.curRel}、最大 {g.maxRel}）")
+    return SCALE_STEPS[rec + g.curRel], SCALE_STEPS[rec], list(SCALE_STEPS[:rec + g.maxRel + 1]), rec
+
+
+def get_scale(name, user32=None):
+    """name（\\\\.\\DISPLAYn）这块屏的缩放：(当前百分比, 推荐百分比, 可选百分比列表)。只读；读不到抛 RuntimeError。"""
+    user32 = user32 or ctypes.windll.user32
+    return _read_scale(user32, name, _scale_source(user32, name))[:3]
+
+
+def ensure_scale(percent, log, user32=None):
+    """让虚拟屏的缩放是 percent；已经是就不动。改了返回 True。只动虚拟屏，别的屏不读也不写。
+
+    哪里不对都抛 RuntimeError：找不到虚拟屏（或不止一块）、虚拟屏是唯一一块屏（和切分辨率一样不碰）、
+    这块屏没有这一档、系统拒绝、设完没变。
+    """
+    user32 = user32 or ctypes.windll.user32
+    name = find_virtual(user32)[0]
+    if not _has_other_display(user32, name):
+        raise RuntimeError("虚拟屏是唯一一块屏，不自动改它的缩放")
+    source = _scale_source(user32, name)
+    current, _recommended, allowed, rec = _read_scale(user32, name, source)
+    if current == percent:
+        return False
+    if percent not in allowed:
+        raise RuntimeError(f"{percent}% 不在 {name} 可选的缩放（{'、'.join(map(str, allowed))}）里")
+    s = _ScaleSet()
+    s.header.type, s.header.size, (s.header.adapterId, s.header.id) = _DC_SET_SCALE, ctypes.sizeof(_ScaleSet), source
+    s.rel = SCALE_STEPS.index(percent) - rec
+    r = user32.DisplayConfigSetDeviceInfo(ctypes.byref(s))
+    if r != 0:
+        raise RuntimeError(f"DisplayConfigSetDeviceInfo 返回 {r}，{name} 的缩放仍是 {current}%")
+    now = _read_scale(user32, name, source)[0]
+    if now != percent:
+        raise RuntimeError(f"系统说设好了，但 {name} 的缩放仍是 {now}%，不是 {percent}%")
+    log(f"虚拟屏 {name} 的缩放从 {current}% 改为 {percent}%。"
+        f"要恢复：在「设置 → 系统 → 屏幕」里选中这块屏，把「缩放」改回 {current}%（别的屏没有动）")
     return True
 
 

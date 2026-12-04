@@ -75,7 +75,7 @@ def make(**kw):
 
 class BlocksTest(unittest.TestCase):
     def test_blocks_are_even_inside_the_screen_and_under_the_limit(self):
-        for w, h in ((1600, 1200), (2048, 1536), (640, 480)):
+        for w, h in ((1600, 1200), (2048, 1536), (640, 480), (1366, 768)):   # 1366 的四分之一是奇数
             for name, (x, y, bw, bh) in fidelity.blocks(w, h).items():
                 with self.subTest(size=(w, h), name=name):
                     self.assertEqual((x % 2, y % 2, bw % 2, bh % 2), (0, 0, 0, 0))

@@ -1,4 +1,6 @@
 import unittest
+from unittest import mock
+
 from usbscreen import video
 
 
@@ -6,7 +8,8 @@ class FfmpegCmdTest(unittest.TestCase):
     def test_cmd_contains_capture_and_low_latency_encode(self):
         cmd = video.ffmpeg_cmd("ffmpeg.exe", 1)
         joined = " ".join(cmd)
-        self.assertIn("ddagrab=output_idx=1:framerate=60:draw_mouse=0,hwdownload,format=bgra,format=nv12", joined)
+        self.assertIn("ddagrab=output_idx=1:framerate=60:draw_mouse=0,hwdownload,format=bgra,"
+                      "scale=out_color_matrix=bt709:out_range=limited:threads=4,format=nv12", joined)
         self.assertNotIn("device_idx", joined)
         self.assertIn("-c:v h264_amf", joined)
         # 实机验收对比过 30M/2 秒关键帧：看不出更清楚，慢帧反而从 24 秒增到 71 秒，抖得更频繁，所以保持 15M/10 秒
@@ -14,7 +17,8 @@ class FfmpegCmdTest(unittest.TestCase):
         self.assertIn("-maxrate 20M", joined)
         self.assertIn("-bf 0", joined)
         self.assertIn(f"-g {video.GOP}", joined)  # 第 2 步里程碑 1 起不发周期关键帧
-        self.assertIn("-bsf:v dump_extra", joined)
+        self.assertIn("-bsf:v h264_metadata=video_full_range_flag=0:colour_primaries=1:"
+                      "transfer_characteristics=1:matrix_coefficients=1,dump_extra", joined)
         self.assertEqual(cmd[-3:], ["-f", "h264", "pipe:1"])
 
     def test_parse_resolution_from_ffmpeg_log(self):
@@ -26,16 +30,30 @@ class FfmpegCmdTest(unittest.TestCase):
 class ModeAndCaptureTest(unittest.TestCase):
     def test_modes(self):
         self.assertEqual(tuple(video.MODES["smooth"]), ("smooth", 1600, 1200, 60, 150))
-        self.assertEqual(tuple(video.MODES["native"]), ("native", 2048, 1536, 30, 200))
+        self.assertEqual(tuple(video.MODES["native"]), ("native", 2048, 1536, 60, 200))   # 原生也是 60 帧（实验记录第 4 节）
 
-    def test_defaults_are_the_m1_command(self):
-        self.assertEqual((video.CAPTURE, video.ENC_ARGS, video.path_color()), ("cpu", None, (0, 0)))
+    def test_defaults_are_the_m2_choice(self):
+        self.assertEqual((video.CAPTURE, video.ENC_ARGS, video.path_color()), ("cpu709", None, (1, 0)))
         self.assertEqual(video.ffmpeg_cmd("f", 1),
                          ["f", "-hide_banner", "-loglevel", "error", "-fflags", "nobuffer", "-f", "lavfi", "-i",
-                          "ddagrab=output_idx=1:framerate=60:draw_mouse=0,hwdownload,format=bgra,format=nv12",
+                          "ddagrab=output_idx=1:framerate=60:draw_mouse=0,hwdownload,format=bgra,"
+                          "scale=out_color_matrix=bt709:out_range=limited:threads=4,format=nv12",
                           "-c:v", "h264_amf", "-usage", "ultralowlatency", "-rc", "cbr", "-b:v", "15M",
-                          "-maxrate", "20M", "-bf", "0", "-g", str(video.GOP), "-bsf:v", "dump_extra",
+                          "-maxrate", "20M", "-bf", "0", "-g", str(video.GOP), "-bsf:v",
+                          "h264_metadata=video_full_range_flag=0:colour_primaries=1:"
+                          "transfer_characteristics=1:matrix_coefficients=1,dump_extra",
                           "-flush_packets", "1", "-f", "h264", "pipe:1"])
+
+    def test_module_defaults_are_read_at_call_time(self):
+        # CAPTURE、ENC_ARGS 是调用时才读的：换掉它们，不带参数的命令、色彩、标记跟着一起变
+        with mock.patch.object(video, "CAPTURE", "cpu"), mock.patch.object(video, "ENC_ARGS", ["-rc", "cqp"]):
+            cmd = video.ffmpeg_cmd("f", 1)
+            self.assertEqual(cmd[cmd.index("-i") + 1],
+                             "ddagrab=output_idx=1:framerate=60:draw_mouse=0,hwdownload,format=bgra,format=nv12")
+            self.assertEqual(cmd[cmd.index("h264_amf") + 1:cmd.index("-bf")], ["-rc", "cqp"])
+            self.assertEqual(cmd[cmd.index("-bsf:v") + 1], "dump_extra")
+            self.assertEqual(video.path_color(), (0, 0))
+            self.assertEqual(video.encode_args()[2:4], ["-rc", "cqp"])
 
     def test_paths_are_the_three_that_work_and_never_draw_the_mouse(self):
         self.assertEqual(sorted(video.CAPTURES), ["bgra", "cpu", "cpu709"])
@@ -57,6 +75,8 @@ class ModeAndCaptureTest(unittest.TestCase):
                 self.assertEqual(video.path_color(name), c.color)
         self.assertEqual(video.CAPTURES["cpu"].tag, None)          # 实际是 BT.601，不标
         self.assertEqual(video.CAPTURES["cpu709"].color, (1, 0))
+        # bgra：AMF 实际转成 BT.709 有限范围，却自标全范围；必须用完整标记覆盖（探测记录、实验记录 3.2）
+        self.assertEqual(tuple(video.CAPTURES["bgra"]), ("hwdownload,format=bgra", (1, 0), video.COLOR_TAG))
         self.assertEqual(video.ffmpeg_cmd("f", 0, capture="cpu709")[-6],
                          "h264_metadata=video_full_range_flag=0:colour_primaries=1:"
                          "transfer_characteristics=1:matrix_coefficients=1,dump_extra")
@@ -76,7 +96,8 @@ class ModeAndCaptureTest(unittest.TestCase):
 
     def test_file_filter_mirrors_each_path_without_grabbing(self):
         self.assertEqual(video.file_filter("cpu"), "format=bgra,format=nv12")
-        self.assertEqual(video.file_filter("cpu709"), "format=bgra,scale=out_color_matrix=bt709:out_range=limited,format=nv12")
+        self.assertEqual(video.file_filter("cpu709"),
+                         "format=bgra,scale=out_color_matrix=bt709:out_range=limited:threads=4,format=nv12")
         self.assertEqual(video.file_filter("bgra"), "format=bgra")
 
     def test_encode_args_end_with_the_container_and_no_output(self):

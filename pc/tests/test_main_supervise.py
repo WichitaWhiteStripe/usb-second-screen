@@ -46,6 +46,8 @@ class SuperviseTest(unittest.TestCase):
         self.a = argparse.Namespace(ffmpeg="ffmpeg.exe", dump_dir=None, record=False)
         self.scale_note = lambda mode, rect: ""   # 不碰真实的 display.scale_percent；要测它的用例换成 m._scale_note 本身
         self.real_scale_note = m._scale_note
+        self.display_hint = lambda mode: ""       # 同理不碰真实的 display.find_virtual；要测它的用例换成 m._display_hint 本身
+        self.real_display_hint = m._display_hint
         env = mock.patch.dict(os.environ)
         env.start()
         self.addCleanup(env.stop)
@@ -95,7 +97,8 @@ class SuperviseTest(unittest.TestCase):
                     mock.patch.object(backpressure, "retry_delay",
                                       self.recording_delay if fast else backpressure.retry_delay), \
                     mock.patch.object(m, "log", self.logs.append), \
-                    mock.patch.object(m, "_scale_note", self.scale_note):
+                    mock.patch.object(m, "_scale_note", self.scale_note), \
+                    mock.patch.object(m, "_display_hint", self.display_hint):
                 t = threading.Thread(target=m.supervise, args=(self.a, rect, probe, self.stop))
                 t.start()
                 t.join(8)
@@ -122,7 +125,10 @@ class SuperviseTest(unittest.TestCase):
         self.assertEqual(kw["size"], (1600, 1200))
         self.assertEqual(kw["build"], "dev")
         self.assertIsInstance(kw["tap"], video.StreamTap)
-        self.assertIn("ddagrab=output_idx=1:framerate=30:draw_mouse=0,hwdownload,format=bgra,format=nv12", cmd)
+        self.assertIn("ddagrab=output_idx=1:framerate=30:draw_mouse=0,hwdownload,format=bgra,"
+                      "scale=out_color_matrix=bt709:out_range=limited:threads=4,format=nv12", cmd)
+        self.assertEqual(cmd[cmd.index("-bsf:v") + 1], video.COLOR_TAG + ",dump_extra")
+        self.assertEqual(kw["color"], (1, 0))
 
     def test_build_comes_from_environment(self):
         os.environ["USBSCREEN_BUILD"] = "v9"
@@ -244,14 +250,15 @@ class SuperviseTest(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
 
     # ---- 里程碑 2：两种模式 ----
-    def test_native_mode_finds_2048x1536_and_runs_session_at_30(self):
+    def test_native_mode_finds_2048x1536_and_runs_session_at_60(self):
         self.a.mode = "native"
         found = []
         self.go(rect=(1920, 0, 3968, 1536), find={"side_effect": lambda f, w, h: found.append((w, h)) or 1})
         _, kw, cmd, _ = self.calls[0]
         self.assertEqual(found[0], (2048, 1536))
-        self.assertEqual((kw["size"], kw["fps_top"], kw["color"]), ((2048, 1536), 30, (0, 0)))
-        self.assertTrue(any("模式 native：2048x1536，30 帧，截屏路径 cpu，编码参数 默认" in l for l in self.logs), self.logs)
+        self.assertEqual((kw["size"], kw["fps_top"], kw["color"]), ((2048, 1536), 60, (1, 0)))
+        self.assertTrue(any("模式 native：2048x1536，60 帧，截屏路径 cpu709，编码参数 默认，色彩 (1, 0)" in l for l in self.logs),
+                        self.logs)
 
     def test_default_mode_is_smooth_60(self):
         self.go()
@@ -264,7 +271,7 @@ class SuperviseTest(unittest.TestCase):
         self.assertEqual(self.calls[0][1]["color"], (1, 0))        # 画面配置里的色彩跟着截屏路径走
         cmd = self.calls[0][2]
         self.assertIn("ddagrab=output_idx=1:framerate=30:draw_mouse=0,hwdownload,format=bgra,"
-                      "scale=out_color_matrix=bt709:out_range=limited,format=nv12", cmd)
+                      "scale=out_color_matrix=bt709:out_range=limited:threads=4,format=nv12", cmd)
         self.assertIn(video.COLOR_TAG + ",dump_extra", cmd)
         i = cmd.index("h264_amf")
         self.assertEqual(cmd[i + 1:i + 5], ["-rc", "qvbr", "-qvbr_quality_level", "22"])
@@ -274,6 +281,7 @@ class SuperviseTest(unittest.TestCase):
         self.a.mode, self.a.switch = "native", True
         order = []
         display = types.SimpleNamespace(ensure_mode=lambda w, h, log: order.append(("ensure", w, h)) or True,
+                                        ensure_scale=lambda pct, log: order.append(("scale", pct)) or True,
                                         scale_percent=lambda rect: None)
         cursor = types.SimpleNamespace(monitor_rect=lambda w, h: order.append(("rect", w, h)) or (1920, 0, 3968, 1536))
         with mock.patch.dict(sys.modules, {"usbscreen.display": display, "usbscreen.cursor": cursor}), \
@@ -281,13 +289,57 @@ class SuperviseTest(unittest.TestCase):
                 mock.patch.object(usbscreen, "cursor", cursor, create=True), \
                 mock.patch.object(m, "DISPLAY_SETTLE_S", 0.01):
             self.go(rect=(1920, 0, 3520, 1200), find={"side_effect": lambda f, w, h: order.append(("find", w, h)) or 1})
-        self.assertEqual(order[:3], [("ensure", 2048, 1536), ("find", 2048, 1536), ("rect", 2048, 1536)])
+        # 先切分辨率，再把缩放设成这种模式的值（native 200%），然后才找屏
+        self.assertEqual(order[:4], [("ensure", 2048, 1536), ("scale", 200), ("find", 2048, 1536), ("rect", 2048, 1536)])
         self.assertEqual(self.calls[0][3], (1920, 0, 3968, 1536))   # 切了分辨率，传进来的旧矩形不再用
 
     @staticmethod
-    def fake_display(ensure, current=(1600, 1200, 60), scale=None):
-        return types.SimpleNamespace(ensure_mode=ensure, scale_percent=lambda rect: scale,
+    def fake_display(ensure, current=(1600, 1200, 60), scale=None, ensure_scale=lambda pct, log: False):
+        return types.SimpleNamespace(ensure_mode=ensure, scale_percent=lambda rect: scale, ensure_scale=ensure_scale,
                                      find_virtual=lambda: ("\\\\.\\DISPLAY9", current, set()))
+
+    # ---- 按模式设缩放（只在本次启动会切分辨率时；假的 display，不碰真实设置）----
+    def test_scale_follows_the_mode_even_when_resolution_was_already_right(self):
+        cursor = types.SimpleNamespace(monitor_rect=lambda w, h: (1920, 0, 1920 + w, h))
+        for mode, want in (("smooth", 150), ("native", 200)):
+            self.setUp()
+            self.a.mode, self.a.switch = mode, True
+            asked = []
+            self.go_with_display(self.fake_display(lambda w, h, log: False, current=(1600, 1200, 60),
+                                                   ensure_scale=lambda pct, log: asked.append(pct) or True), cursor)
+            self.assertEqual(asked, [want])                      # 每次启动只设一次
+            w, h = video.MODES[mode].width, video.MODES[mode].height
+            self.assertEqual(self.calls[0][3], (1920, 0, 1920 + w, h))   # 缩放变了也重新取桌面矩形
+
+    def test_failed_scale_change_is_one_log_line_and_the_session_still_runs(self):
+        self.a.mode, self.a.switch = "native", True
+
+        def refuse(pct, log):
+            raise RuntimeError("200% 不在这块屏可选的缩放 [100, 125, 150] 里")
+
+        self.go_with_display(self.fake_display(lambda w, h, log: False, ensure_scale=refuse), rect=(1920, 0, 3968, 1536))
+        lines = [l for l in self.logs if "缩放" in l]
+        self.assertEqual(len(lines), 1, self.logs)
+        self.assertIn("没能把虚拟屏的缩放设成 200%：200% 不在这块屏可选的缩放", lines[0])
+        self.assertIn("不影响运行", lines[0])
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0][3], (1920, 0, 3968, 1536))   # 什么都没变，传进来的矩形照用
+
+    def test_scale_is_left_alone_when_the_resolution_switch_failed(self):
+        self.a.switch = True
+        asked = []
+
+        def ensure(w, h, log):
+            raise RuntimeError("虚拟屏是唯一一块屏，自动切分辨率可能让你看不到任何画面，已跳过")
+
+        self.go_with_display(self.fake_display(ensure, ensure_scale=lambda pct, log: asked.append(pct) or True))
+        self.assertEqual(asked, [])
+
+    def test_keep_display_never_touches_the_scale(self):
+        asked = []
+        self.go_with_display(self.fake_display(lambda w, h, log: asked.append("mode") or False,
+                                               ensure_scale=lambda pct, log: asked.append(pct) or True))
+        self.assertEqual(asked, [])                               # a.switch 没给（等同 --keep-display）
 
     def go_with_display(self, display, cursor=None, **kw):
         mods = {"usbscreen.display": display}
@@ -324,15 +376,35 @@ class SuperviseTest(unittest.TestCase):
         def ensure(w, h, log):
             raise RuntimeError("切失败")
 
+        self.display_hint = self.real_display_hint
         self.go_with_display(self.fake_display(ensure, current=(1280, 720, 60)),
                              find={"side_effect": [RuntimeError("找不到 1600x1200 的虚拟屏"), 1]})
         retry = next(l for l in self.logs if l.startswith("找不到 1600x1200 的虚拟屏"))
-        self.assertIn("虚拟屏现在是 1280x720", retry)
-        self.assertIn("--mode native/smooth --keep-display", retry)
+        self.assertTrue(retry.endswith("秒重试（虚拟屏现在是 1280x720，不是 smooth 要的 1600x1200；"
+                                       "请在显示设置里把虚拟屏改成 1600x1200）"), retry)
+
+    def test_keep_display_retry_line_also_says_what_the_display_is_now(self):
+        self.display_hint = self.real_display_hint                 # a.switch 没给：不切，但重试行照样带当前分辨率
+        self.go_with_display(self.fake_display(None, current=(2048, 1536, 60)),
+                             find={"side_effect": [RuntimeError("找不到 1600x1200 的虚拟屏"), 1]})
+        retry = next(l for l in self.logs if l.startswith("找不到 1600x1200 的虚拟屏"))
+        self.assertIn("（虚拟屏现在是 2048x1536，不是 smooth 要的 1600x1200；请在显示设置里把虚拟屏改成 1600x1200）", retry)
+
+    def test_retry_line_has_no_hint_when_the_display_cannot_be_read_or_already_matches(self):
+        def no_virtual():
+            raise RuntimeError("找不到虚拟屏")
+
+        for find_virtual in (no_virtual, lambda: ("\\\\.\\DISPLAY9", (1600, 1200, 60), set())):
+            self.setUp()
+            self.display_hint = self.real_display_hint
+            display = types.SimpleNamespace(find_virtual=find_virtual)
+            self.go_with_display(display, find={"side_effect": [RuntimeError("找不到 1600x1200 的虚拟屏"), 1]})
+            retry = next(l for l in self.logs if l.startswith("找不到 1600x1200 的虚拟屏"))
+            self.assertTrue(retry.endswith("秒重试"), retry)
 
     def test_refused_switch_runs_in_the_other_mode_when_display_already_matches_it(self):
         cursor = types.SimpleNamespace(monitor_rect=lambda w, h: (1920, 0, 1920 + w, h))
-        for want_mode, cur, other, size, fps in (("smooth", (2048, 1536, 60), "native", (2048, 1536), 30),
+        for want_mode, cur, other, size, fps in (("smooth", (2048, 1536, 60), "native", (2048, 1536), 60),
                                                  ("native", (1600, 1200, 60), "smooth", (1600, 1200), 60)):
             self.setUp()
             self.a.mode, self.a.switch = want_mode, True
@@ -354,7 +426,7 @@ class SuperviseTest(unittest.TestCase):
 
     def test_scale_is_logged_with_a_hint_when_it_differs_from_the_mode(self):
         self.a.mode = "native"
-        for scale, want in ((200, "色彩 (0, 0)，缩放 200%"),
+        for scale, want in ((200, "色彩 (1, 0)，缩放 200%"),
                             (150, "缩放 150%（native 模式建议 200%，在「设置 → 系统 → 屏幕」里改）")):
             self.setUp()
             self.scale_note = self.real_scale_note
@@ -367,7 +439,7 @@ class SuperviseTest(unittest.TestCase):
             self.assertTrue(line.endswith(want), line)
 
     def test_smooth_scale_note(self):
-        for scale, want in ((150, "色彩 (0, 0)，缩放 150%"),
+        for scale, want in ((150, "色彩 (1, 0)，缩放 150%"),
                             (175, "缩放 175%（smooth 模式建议 150%，在「设置 → 系统 → 屏幕」里改）")):
             self.setUp()
             self.scale_note = self.real_scale_note
@@ -387,9 +459,9 @@ class SuperviseTest(unittest.TestCase):
 class MeasureLatencyMainTest(unittest.TestCase):
     """measure latency 的入口：display/cursor/measure_ui 全用假的，不切屏、不开窗口。"""
 
-    def run_main(self, ensure, monitor_rect, supervise=None):
+    def run_main(self, ensure, monitor_rect, supervise=None, ensure_scale=lambda pct, log: False):
         logs = []
-        display = types.SimpleNamespace(ensure_mode=ensure, scale_percent=lambda rect: None)
+        display = types.SimpleNamespace(ensure_mode=ensure, scale_percent=lambda rect: None, ensure_scale=ensure_scale)
         cursor = types.SimpleNamespace(monitor_rect=monitor_rect, primary_size=lambda: (1920, 1080))
         ui = types.SimpleNamespace(run_flips=lambda *a, **k: None)
         mods = {"usbscreen.display": display, "usbscreen.cursor": cursor, "usbscreen.measure_ui": ui}
@@ -410,6 +482,21 @@ class MeasureLatencyMainTest(unittest.TestCase):
         self.assertEqual(len(ensure_calls), 1)
         self.assertEqual(seen, [False])
 
+    def test_measurement_that_switches_the_display_also_sets_the_scale_once(self):
+        asked = []
+        self.run_main(lambda w, h, log: False, lambda w, h: (0, 0, w, h),
+                      ensure_scale=lambda pct, log: asked.append(pct) or True)
+        self.assertEqual(asked, [150])                            # 默认 smooth 模式
+
+    def test_scale_is_not_set_when_the_measurement_could_not_switch(self):
+        asked = []
+
+        def ensure(w, h, log):
+            raise RuntimeError("虚拟屏是唯一一块屏")
+
+        self.run_main(ensure, lambda w, h: (0, 0, w, h), ensure_scale=lambda pct, log: asked.append(pct) or True)
+        self.assertEqual(asked, [])
+
     def test_no_screen_after_failed_switch_logs_and_returns_nonzero(self):
         def ensure(w, h, log):
             raise RuntimeError("虚拟屏是唯一一块屏")
@@ -418,7 +505,7 @@ class MeasureLatencyMainTest(unittest.TestCase):
             raise RuntimeError("找不到 1600x1200 的虚拟屏")
 
         rc, logs = self.run_main(ensure, no_rect)
-        self.assertNotEqual(rc, 0)
+        self.assertEqual(rc, 1)
         self.assertTrue(any("找不到 1600x1200 的虚拟屏" in l for l in logs), logs)
 
 

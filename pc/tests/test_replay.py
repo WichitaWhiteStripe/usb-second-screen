@@ -121,6 +121,10 @@ class FileSourcePacingTest(unittest.TestCase):
         for g in gaps:
             self.assertAlmostEqual(g, 20.0, delta=1.0)
 
+    def test_gap_clock_defaults_to_the_high_resolution_counter(self):
+        # 节拍记录和定节拍用同一个时钟，默认是 perf_counter（time.time / 旧版 monotonic 在 Windows 上只有约 15.6 ms 一格）
+        self.assertIs(video.FileSource(None, 50, frames=[b"x"])._clock, time.perf_counter)
+
     def test_windows_timer_resolution_is_raised_and_restored(self):
         for how in ("done", "close", "error"):
             winmm = mock.Mock()

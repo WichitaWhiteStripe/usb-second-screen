@@ -48,7 +48,8 @@ class FfmpegCmdV2Test(unittest.TestCase):
         joined = " ".join(cmd)
         self.assertIn(f"-g {video.GOP}", joined)
         self.assertGreaterEqual(video.GOP, 36000)   # 至少 10 分钟才可能有一个完整帧，等于没有周期关键帧
-        self.assertIn("ddagrab=output_idx=1:framerate=30:draw_mouse=0,hwdownload,format=bgra,format=nv12", joined)
+        self.assertIn("ddagrab=output_idx=1:framerate=30:draw_mouse=0,hwdownload,format=bgra,"
+                      "scale=out_color_matrix=bt709:out_range=limited:threads=4,format=nv12", joined)
         self.assertIn("-b:v 15M", joined)
         self.assertEqual(cmd[-3:], ["-f", "h264", "pipe:1"])
 

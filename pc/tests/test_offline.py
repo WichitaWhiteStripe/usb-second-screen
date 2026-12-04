@@ -32,7 +32,7 @@ class CommandTest(unittest.TestCase):
     def test_encode_cmd_uses_the_capture_path_without_grabbing_the_screen(self):
         cmd = offline.encode_cmd("ff", ["-i", "ref.mkv"], "cpu709", offline.CANDIDATES["high"], "o.h264")
         self.assertNotIn("ddagrab", " ".join(cmd))
-        self.assertEqual(cmd[cmd.index("-vf") + 1], "format=bgra,scale=out_color_matrix=bt709:out_range=limited,format=nv12")
+        self.assertEqual(cmd[cmd.index("-vf") + 1], "format=bgra,scale=out_color_matrix=bt709:out_range=limited:threads=4,format=nv12")
         i = cmd.index("-frame_skipping")
         self.assertEqual(cmd[i:i + 6], ["-frame_skipping", "0", "-filler_data", "0", "-bf", "0"])
         self.assertEqual(cmd[cmd.index("-bsf:v") + 1], video.COLOR_TAG + ",dump_extra")   # 标记跟着路径走

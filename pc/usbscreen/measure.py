@@ -96,8 +96,10 @@ def summarize_log(lines):
         "realigns": sum(1 for e in events if "重新对齐（第" in e),
         "keyframe_requests": sum(1 for e in events if "iPad 要完整帧：" in e),
         "one_frame_tick_ratio": round(sum(t1) / ticks, 4) if ticks else None,
-        # 30 帧模式的节奏：理想是每两个刷新周期恰好一帧，分母是「周期数的一半」
-        "two_tick_ratio": round(sum(step2) / (ticks / 2), 4) if ticks and step2 else None,
+        # 30 帧会话的节奏：理想是每两个刷新周期恰好一帧，分母是「周期数的一半」。
+        # 日志里出现过 30 帧的模式（含回放）才算；纯 60 帧的会话里这个数没有意义，给 None。不按秒拆：混着跑的日志整段一起算
+        "two_tick_ratio": (round(sum(step2) / (ticks / 2), 4)
+                           if ticks and step2 and any(m.endswith(" 30 帧") for m in modes) else None),
         "mode": "、".join(dict.fromkeys(modes)) if modes else None,
         "ticks0": sum(t0), "ticks2p": sum(t2),
         "gap_max": max(gap) if gap else None, "stall_seconds": sum(1 for v in gap if v >= 3),
