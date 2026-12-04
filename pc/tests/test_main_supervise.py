@@ -291,6 +291,21 @@ class SuperviseTest(unittest.TestCase):
             self.go()
         self.assertEqual(self.calls[0][2][-3:], ["-f", "flv", "pipe:1"])
 
+    def test_display_options_go_into_the_control_hello_only_when_given(self):
+        self.go()
+        self.assertNotIn("hello_extra", self.calls[0][1])                          # 不给：握手不带，iPad 用自己的默认
+        self.assertFalse(any("显示方式" in l for l in self.logs))
+        self.setUp()
+        self.a.display, self.a.queue = "metal", 1
+        self.go()
+        self.assertEqual(self.calls[0][1]["hello_extra"], {"display": "metal", "queue": 1})
+        self.assertTrue(any(l.startswith("显示方式 metal，排队 1") for l in self.logs), self.logs)
+        self.setUp()
+        self.a.display, self.a.queue = None, 2                                     # 只给一个也行
+        self.go()
+        self.assertEqual(self.calls[0][1]["hello_extra"], {"queue": 2})
+        self.assertTrue(any(l.startswith("显示方式 默认，排队 2") for l in self.logs), self.logs)
+
     def test_switch_changes_display_mode_then_looks_up_the_new_rect(self):
         self.a.mode, self.a.switch = "native", True
         order = []
@@ -521,6 +536,26 @@ class MeasureLatencyMainTest(unittest.TestCase):
         rc, logs = self.run_main(ensure, no_rect)
         self.assertEqual(rc, 1)
         self.assertTrue(any("找不到 1600x1200 的虚拟屏" in l for l in logs), logs)
+
+
+class DisplayOptionArgsTest(unittest.TestCase):
+    def parse(self, argv):
+        seen = []
+        with mock.patch.object(m, "reconfigure_output"), mock.patch.object(m, "log", lambda s: None), \
+                mock.patch.object(m, "supervise", seen.append), contextlib.redirect_stderr(io.StringIO()):
+            m.main(argv)
+        return seen[0]
+
+    def test_flags_parse_and_default_to_none(self):
+        a = self.parse(["run"])
+        self.assertEqual((a.display, a.queue, a.container), (None, None, None))
+        a = self.parse(["run", "--display", "timed", "--queue", "2", "--container", "flv"])
+        self.assertEqual((a.display, a.queue, a.container), ("timed", 2, "flv"))
+
+    def test_unknown_values_are_usage_errors(self):
+        for argv in (["run", "--display", "opengl"], ["run", "--queue", "3"], ["run", "--container", "mkv"]):
+            with self.subTest(argv), self.assertRaises(SystemExit):
+                self.parse(argv)
 
 
 class SwitchIntervalTest(unittest.TestCase):

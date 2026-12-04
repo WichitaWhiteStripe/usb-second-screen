@@ -21,6 +21,13 @@ READBACK_NV12_VIDEO, READBACK_NV12_FULL = 1, 2  # 回传像素的格式：NV12�
 READBACK_MAX_PIXELS = 1 << 18                   # 一次回传的矩形最多这么多像素（NV12 约 393 KB）
 HELLO_MAX_LEN, HELLO_MAX_DEPTH = 65536, 16      # 握手内容的长度和嵌套上限，与 iPad 端 Wire.helloShapeOK 一致
 FLAG_IDR = 1  # 画面帧 flags 的位 0：完整帧
+# 电脑在控制连接的握手里可以带两个可选字段，告诉 iPad 这次会话怎么显示（规格 8.2；对比实验用，不带就用 iPad 自己的默认）：
+#   display  显示路径：immediate 解完马上交给系统图层；layer 按刷新节拍交给系统图层；timed 同上但帧带显示时刻；
+#            contents 按节拍把解码结果直接设成图层内容；metal 按节拍自己用 Metal 画
+#   queue    按节拍显示时等着显示的帧最多排几帧：1 是只留最新，2 是多垫一帧吸收抖动
+# iPad 不认识的取值按它的默认处理；实际用的是哪种，看它每秒统计里的 display 键（如 "layer/2"）
+DISPLAYS = ("immediate", "layer", "timed", "contents", "metal")
+QUEUES = (1, 2)
 
 _HEADER = struct.Struct(">BI")
 _FIXED = {

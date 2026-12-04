@@ -86,6 +86,9 @@ def supervise(a, rect=None, probe=None, stop=None, replay=None):
     capture = getattr(a, "capture", None) or video.CAPTURE
     enc_args = shlex.split(a.enc_args) if getattr(a, "enc_args", None) else None
     container = getattr(a, "container", None) or video.CONTAINER
+    # 显示方式和排队深度：给了才放进握手，不给就由 iPad 用它自己的默认
+    hello_extra = {k: v for k, v in (("display", getattr(a, "display", None)), ("queue", getattr(a, "queue", None)))
+                   if v is not None}
     width, height = mode.width, mode.height
     switch = getattr(a, "switch", False)  # 只有真正要推画面的子命令才改显示模式
 
@@ -141,6 +144,9 @@ def supervise(a, rect=None, probe=None, stop=None, replay=None):
         extra = {"fps_top": mode.fps, "color": video.path_color(capture)}  # 回退可能改了 mode，循环之后再取
     else:
         video_cmd = lambda fps: fps  # 回放：「命令」就是帧率，交给 FileSource
+    if hello_extra:
+        extra["hello_extra"] = hello_extra
+        log(f"显示方式 {hello_extra.get('display', '默认')}，排队 {hello_extra.get('queue', '默认')}（握手里告诉 iPad；实际生效的看 iPad 统计里的 display）")
     tap = video.StreamTap(a.dump_dir, record=a.record)
     watcher = usbmux.DeviceWatcher()
     watcher.start()
@@ -314,7 +320,7 @@ def apply_switch_interval(ms):
 
 
 def main(argv=None):
-    from . import video  # 只用它的两张表（模式、截屏路径）；不碰 Windows 接口
+    from . import protocol, video  # 只用它们的几张表（模式、截屏路径、显示方式）；不碰 Windows 接口
     reconfigure_output()
     ap = argparse.ArgumentParser(prog="usbscreen")
     ap.add_argument("command", choices=["run", "probe", "measure", "summarize", "offline"])
@@ -338,6 +344,11 @@ def main(argv=None):
     ap.add_argument("--enc-args", help='替换默认编码参数（实验用），例如 "-usage ultralowlatency -rc cbr -b:v 15M -maxrate 20M"；默认见 video.ENC_ARGS')
     ap.add_argument("--container", choices=list(video.CONTAINERS),
                     help="ffmpeg 输出的封装（实验用，默认见 video.CONTAINER）：h264 是裸码流，flv 每帧带长度、不用等下一帧")
+    ap.add_argument("--display", choices=list(protocol.DISPLAYS),
+                    help="iPad 怎么显示（对比实验用，不写用 iPad 的默认）：immediate 解完就显示；layer 按刷新节拍；"
+                         "timed 按节拍且帧带显示时刻；contents 直接设图层内容；metal 自己画")
+    ap.add_argument("--queue", type=int, choices=list(protocol.QUEUES),
+                    help="按节拍显示时最多排几帧（对比实验用）：1 只留最新，2 多垫一帧")
     ap.add_argument("--switch-ms", type=float,
                     help="解释器线程切换间隔，毫秒（实验用，0.1～100；不写用 SWITCH_MS，再没有就是 Python 默认的 5）")
     ap.add_argument("--scale", type=int, help="measure chart：虚拟屏的 Windows 缩放百分比（不写就读系统当前值）")

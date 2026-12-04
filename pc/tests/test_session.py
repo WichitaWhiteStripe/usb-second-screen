@@ -246,6 +246,15 @@ class HandshakeAndStreamTest(Base):
         d = json.loads(line[3:])
         self.assertTrue({"bytes", "send_ms", "unacked"} <= set(d), d)
 
+    def test_hello_extra_goes_into_the_control_hello_but_not_the_video_one(self):
+        self.start(hello_extra={"display": "metal", "queue": 1})
+        self.ipad.wait("control", 1)
+        self.ipad.wait("video", 1)
+        ctl_hello, video_hello = self.ipad.hellos[0], self.ipad.hellos[1]
+        self.assertEqual((ctl_hello["display"], ctl_hello["queue"]), ("metal", 1))
+        self.assertNotIn("display", video_hello)
+        self.assertNotIn("queue", video_hello)
+
     def test_active_age_from_hello_is_logged(self):
         self.ipad.hello_extra = {"active_ms": 180}
         self.start()

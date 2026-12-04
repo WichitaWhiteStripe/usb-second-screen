@@ -350,13 +350,14 @@ def _close(sock):
 
 def run_session(open_conn, video_cmd, rect, log, *, hook=None, source_factory=video.VideoSource,
                 size=(1600, 1200), build="dev", tap=None, probe=None, current_pos=None,
-                fps_top=60, adaptive_fps=True, color=(0, 0)):
+                fps_top=60, adaptive_fps=True, color=(0, 0), hello_extra=None):
     """连上 iPad 跑一次会话，直到控制连接结束。
 
     open_conn()：返回一条连到 iPad 27100 端口的新连接（控制连接和每个世代的画面连接都用它开）。
     video_cmd(fps)：返回 ffmpeg 命令行。
     fps_top：这种模式的最高帧率（smooth、native 都是 60）；adaptive_fps=False 时帧率永远不变（回放实验用）。
     color：画面配置消息里的 (色彩矩阵, 范围)。
+    hello_extra：并进控制连接握手的可选字段（显示方式 display、排队深度 queue）；画面连接的握手不带。
     current_pos(rect)：返回当前鼠标位置 (x, y, 是否在虚拟屏内) 或 None；连上后先发一次，iPad 不用等鼠标动才有光标。
     不给 hook 时它和钩子一起取自 cursor 模块；给了 hook（测试）就只在显式给了 current_pos 时才取。
     返回值："old-app"（iPad 上是没有握手的旧版 App）、"version"（协议版本不一致）、
@@ -365,7 +366,7 @@ def run_session(open_conn, video_cmd, rect, log, *, hook=None, source_factory=vi
     session_id = secrets.token_hex(8)
     sock = open_conn()
     try:
-        hello, reader, pending = control.handshake(sock, protocol.ROLE_CONTROL, session_id, build)
+        hello, reader, pending = control.handshake(sock, protocol.ROLE_CONTROL, session_id, build, extra=hello_extra)
     except control.HelloTimeout:
         _close(sock)
         return "old-app"

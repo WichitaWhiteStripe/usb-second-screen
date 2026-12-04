@@ -25,14 +25,14 @@ class VersionMismatch(ConnectionError):
         self.remote = remote
 
 
-def handshake(sock, role, session_id, build, timeout=1.0):
-    """连上后先发本端握手，再等对方握手（最多 timeout 秒）。
+def handshake(sock, role, session_id, build, timeout=1.0, extra=None):
+    """连上后先发本端握手，再等对方握手（最多 timeout 秒）。extra：并进本端握手的可选字段（如显示方式），不能盖掉固定的五个。
 
     返回 (对方握手的字典, MessageReader, 握手之后已经收到的消息列表)；调用方接着用这个 reader 读后面的字节。
     等不到抛 HelloTimeout；第一条消息不是握手抛 OldPeer（HelloTimeout 的子类）；握手内容解不开抛 ProtocolError；版本不一致先发「再见」再抛 VersionMismatch。
     """
-    sock.sendall(protocol.pack_hello({"protocol": protocol.VERSION, "role": role, "session": session_id,
-                                      "build": build, "features": []}))
+    hello = {"protocol": protocol.VERSION, "role": role, "session": session_id, "build": build, "features": []}
+    sock.sendall(protocol.pack_hello({**hello, **{k: v for k, v in (extra or {}).items() if k not in hello}}))
     reader, pending = protocol.MessageReader(), []
     deadline = time.monotonic() + timeout
     while not pending:

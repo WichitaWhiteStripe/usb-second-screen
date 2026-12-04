@@ -42,6 +42,14 @@ class HandshakeTest(unittest.TestCase):
         self.assertEqual(p.unpack_hello(payload), {"protocol": 2, "role": "control", "session": "00112233aabbccdd",
                                                    "build": "dev", "features": []})
 
+    def test_extra_fields_ride_along_but_cannot_override_the_fixed_ones(self):
+        self.ipad.sendall(p.pack_hello(IPAD_HELLO))
+        control.handshake(self.pc, p.ROLE_CONTROL, "s1", "dev", extra={"display": "metal", "queue": 1, "role": "video",
+                                                                       "protocol": 9})
+        (_, payload), = read_msgs(self.ipad, 1)
+        self.assertEqual(p.unpack_hello(payload), {"protocol": 2, "role": "control", "session": "s1", "build": "dev",
+                                                   "features": [], "display": "metal", "queue": 1})
+
     def test_old_app_without_hello_times_out(self):
         t0 = time.time()
         with self.assertRaises(control.HelloTimeout):

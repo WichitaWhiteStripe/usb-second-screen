@@ -48,7 +48,7 @@ def build(name, f):
 
 class VectorTest(unittest.TestCase):
     def test_every_vector_encodes_to_the_shared_bytes(self):
-        self.assertEqual(len(VECTORS), 24)
+        self.assertEqual(len(VECTORS), 25)
         for name, v in VECTORS.items():
             with self.subTest(name):
                 msg = build(name, v["fields"])
@@ -65,6 +65,11 @@ class VectorTest(unittest.TestCase):
         self.assertEqual(p.unpack(p.KEYFRAME, self.payload("keyframe")), (1, -12909, 3))
         self.assertEqual(p.unpack(p.CURSOR, self.payload("cursor")), (0.25, 0.5, 1, VECTORS["cursor"]["fields"]["t"]))
         self.assertEqual(p.unpack_hello(self.payload("hello")), VECTORS["hello"]["fields"])
+        shown = p.unpack_hello(self.payload("hello_display"))                 # 显示选项：握手里的两个可选字段
+        self.assertEqual((shown["display"], shown["queue"]), ("metal", 1))
+        self.assertIn(shown["display"], p.DISPLAYS)
+        self.assertIn(shown["queue"], p.QUEUES)
+        self.assertEqual((p.DISPLAYS, p.QUEUES), (("immediate", "layer", "timed", "contents", "metal"), (1, 2)))
         self.assertEqual(p.unpack_bye(self.payload("bye")), (2, "被新会话顶掉"))
         self.assertEqual(p.unpack_measure(self.payload("measure_luma_on")), (1, None))
         self.assertEqual(p.unpack_measure(self.payload("measure_rect")), (2, (10, 20, 300, 400)))
