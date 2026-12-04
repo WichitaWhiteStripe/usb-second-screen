@@ -4,7 +4,7 @@
 
 **Goal:** 把带内视频延迟压到中位 ≤ 50 ms、95% ≤ 70 ms，把「每个刷新周期恰好一帧」做到 ≥ 99%、≥ 50 ms 的卡顿 10 分钟 ≤ 1 次，钩子回调 99% 保持 ≤ 2 ms。每项改动都留前后对比数字；达不到的，写清差距落在哪一段。
 
-**Architecture:** 四处动手，每处都做成可切换、先量后定。① 截屏到编码不出显存：ddagrab 的显卡帧经 `vpp_amf` 转色后直接给 `h264_amf`，并关掉 ffmpeg 的固定帧率补帧（现在的「60 帧」有一半是补出来的重复帧，帧成对到达的根源在这里）。② ffmpeg 的输出换成每帧带长度的 FLV，电脑端读够就发，不再等下一帧的开头；发给 iPad 的内容不变。③ iPad 的显示方式由电脑在握手里指定（系统视频图层立即显示 / 按刷新节拍 / 带显示时刻、直接设图层内容、Metal 自己画，各配排 1 帧或 2 帧），上机跑完矩阵再定默认。④ 补三处打点：心跳往返拆成上行和下行、iPad 发心跳应答的耗时、iPad 主线程每个刷新周期的耗时；帧回报里的「提交显示」改报目标显示时刻（规格 4.1 甲的定义）。电脑端仍是 Python 标准库加 ffmpeg 命令行。
+**Architecture:** 四处动手，每处都做成可切换、先量后定。① 截屏到编码不出显存：ddagrab 的显卡帧经 `vpp_amf` 转色后直接给 `h264_amf`，并关掉 ffmpeg 的固定帧率补帧（现在的「60 帧」有一半是补出来的重复帧，帧成对到达的根源在这里）。② ffmpeg 的输出换成每帧带长度的 FLV，电脑端读够就发，不再等下一帧的开头；发给 iPad 的内容不变。③ iPad 的显示方式由电脑在握手里指定（系统视频图层立即显示 / 按刷新节拍 / 带显示时刻、直接设图层内容、Metal 自己画，各配排 1 帧或 2 帧），上机比过再定默认；其中带内比得出高下的只有「立即 / 排 1 帧 / 排 2 帧」，几条上屏路径之间的先后要等里程碑 5 的相机。④ 补三处打点：心跳往返拆成上行和下行、iPad 发心跳应答的耗时、iPad 主线程每个刷新周期的耗时；帧回报里的「提交显示」改报目标显示时刻（规格 4.1 甲的定义）。电脑端仍是 Python 标准库加 ffmpeg 命令行。
 
 **Tech Stack:** 同里程碑 2：电脑端 Python 3.14（只用标准库）+ `bin\ffmpeg.exe` / `ffprobe.exe`（9.1 essentials）；iPad 端 Swift 5、iOS 12.0、VideoToolbox、Metal；纯 Swift 逻辑在 GitHub Actions（macos-15、Xcode 16.4）上跑 `swift test`。
 
@@ -16,12 +16,12 @@
 
 内容：
 
-- [x] 截屏改显卡内转色的路径（`vpp`），成为默认的前提是颜色关卡过、放视频时每秒真实新画面 ≥ 58、带内延迟不升；查清 dts 警告；smooth 模式同样评估 → 任务 2（路径进代码）、任务 9（上机判定）、任务 16（落默认值）
-- [x] 输出封装换成带长度的 FLV，去掉「等下一帧起始码」的一帧；回放和留存的码流不受影响；验证每帧到达不再等下一帧 → 任务 3（拆帧器、`--container`）、任务 10（上机）、任务 16
-- [x] ffmpeg 补帧：不补帧时静止画面的行为（ddagrab 的 `dup_frames`）、和 iPad 排队的配合；必要时电脑端拉开发帧间隔 → 任务 11（实测）、任务 15（条件任务，只在任务 13 的矩阵里没有组合达标时派）
-- [x] 编码器参数 `-async_depth`、`-latency` 等逐项对比，只留确有收益的 → 任务 12、任务 16
+- [x] 截屏改显卡内转色的路径（`vpp`），成为默认的前提是颜色关卡过、放视频时每秒真实新画面 ≥ 58、带内延迟不升；查清 dts 警告；smooth 模式同样评估 → 任务 2.0（先上机确认写法能跑、数出帧）、任务 2（路径进代码）、任务 2.1（颜色关卡，紧跟任务 2）、任务 9 第 1 步（dts）、任务 10（延迟对比和判定）、任务 16（落默认值）
+- [x] 输出封装换成带长度的 FLV，去掉「等下一帧起始码」的一帧；回放和留存的码流不受影响；验证每帧到达不再等下一帧 → 任务 3（拆帧器、`--container`；FLV 下显式固定帧率）、任务 9 第 2、3 步（上机）、任务 10（延迟对比）、任务 16
+- [x] ffmpeg 补帧：不补帧时静止画面的行为（ddagrab 的 `dup_frames`）、和 iPad 排队的配合；必要时电脑端拉开发帧间隔 → 任务 2.0（实测，和出帧数同一次跑；原任务 11 并入）、任务 15（条件任务，只在任务 13 里没有取法达标时派）
+- [x] 编码器参数 `-async_depth`、`-latency` 对比，只留确有收益的 → 任务 12（两项合在一起测，有收益再拆）、任务 16
 - [x] 设计 6.2 的 `sys.setswitchinterval` → 任务 4（`--switch-ms`）、任务 12（实测）、任务 16
-- [x] iPad 显示：三种显示路径和两种缓冲取法（设计 8.2）加「立即显示」，在新截屏路径下重新比 → 任务 5（握手选项）、任务 6、7、8（iPad 端）、任务 13（矩阵和选法）
+- [x] iPad 显示：三种显示路径和两种缓冲取法（设计 8.2）加「立即显示」，在新截屏路径下重新比 → 任务 5（握手选项）、任务 6、7、8（iPad 端）、任务 13。带内能比的是「立即 / 按节拍排 1 帧 / 排 2 帧」，这三种完整比；四条上屏路径之间谁更早带内分不出（回报的都是同一个目标时刻），本里程碑只验可用性，真实上屏先后留给里程碑 5 相机
 - [x] 心跳往返变慢的原因并修 → 任务 4（往返拆两程）、任务 7（iPad 端两处耗时）、任务 13 第 6 步（判定表）、任务 14（条件任务）或任务 16
 - [x] 钩子回调延迟 99% ≤ 2 ms（已达标，保持）→ 任务 12（切换间隔对它的影响）、任务 18
 - [x] 「编码器直接吃 BGRA」（设计第 12 节那一行里有）→ 里程碑 2 已提前做完（`bgra` 路径，放视频时掉帧，未做默认）；本里程碑的 `vpp` 是它的后继，不再重复
@@ -31,14 +31,14 @@
 - [x] 带内视频延迟中位 ≤ 50 ms、95% ≤ 70 ms → 任务 18 第 2 步
 - [x] 每周期恰好一帧 ≥ 99%；≥ 50 ms 卡顿 10 分钟 ≤ 1 次 → 任务 18 第 3 步
 - [x] 钩子回调延迟 99% ≤ 2 ms → 任务 18 第 4 步
-- [x] 每项改动留有前后对比数字 → 任务 1（改动前）、任务 9～13 各自的对比行、任务 18 的汇总表
+- [x] 每项改动留有前后对比数字 → 任务 1（改动前）、任务 10、12、13 各自的对比行、任务 18 的汇总表
 - [x] 达不到时写清差距落在哪段、要不要动问题 5（编码器进主程序）→ 任务 18 第 6 步，出数据、请使用者定，不预设
 
 里程碑 2 验收记录第 4 节转来的四条，去处：
 
-- [x] 截屏出帧成对（当时写的是留给后面自写截屏程序）→ 根源已查明是 ffmpeg 补帧，本里程碑用命令行就能治：任务 2、9、11
-- [x] 心跳往返 99% 8.95 ms、≥ 3 周期空拍偏多 → 任务 4、7、13；空拍随截屏路径和显示方式一起在任务 13 的矩阵里看
-- [x] native 比 smooth 的延迟高约 30 ms（2048 的截屏下载和 CPU 转色）→ `vpp` 路径把这两步都拿掉了，任务 9 第 5 步两种模式并排量
+- [x] 截屏出帧成对（当时写的是留给后面自写截屏程序）→ 根源已查明是 ffmpeg 补帧，本里程碑用命令行就能治：任务 2.0、2、10
+- [x] 心跳往返 99% 8.95 ms、≥ 3 周期空拍偏多 → 任务 4、7、13；空拍随截屏路径和显示的取法一起在任务 10、13 的对比里看
+- [x] native 比 smooth 的延迟高约 30 ms（2048 的截屏下载和 CPU 转色）→ `vpp` 路径把这两步都拿掉了，任务 10 两种模式并排量
 - [x] 锁屏回归未测 → 任务 18 第 5 步
 
 顺带做的两处（不在那一行里，写明免得被当成夹带）：
@@ -52,13 +52,16 @@
 |---|---|
 | 现在的「native 60」每秒只有约 30 张真实新画面。ffmpeg 输出裸码流时默认按固定帧率补帧，补的重复帧紧贴真帧，这就是帧成对到达（间隔 6 / 27 ms）的根源。`-fps_mode passthrough` 下每秒真实新画面（2048×1536，静止，15 秒）：cpu709（4 线程）36、8 线程 39、cpu（BT.601）34、bgra 58；1600×1200 的 cpu709 是 53。浏览器全屏放 1080p 视频时：cpu709 35、bgra 42 | 主控实测，工具 `.superpowers/m3/flvprobe.py`（不在仓库）。判据是「每秒帧数」和间隔分布，必须在 `-fps_mode passthrough` 下数；测时要停掉日常副屏（两路截屏、编码互抢） |
 | `-init_hw_device d3d11va=dx -filter_hw_device dx -f lavfi -i ddagrab=…,vpp_amf=format=nv12` 加 `-fps_mode passthrough -c:v h264_amf …` 能跑：静止 60 张/秒、间隔中位 15.6 ms、84% 落在 14～20 ms；浏览器放视频时仍 60 张/秒但间隔抖（14% 小于 5 ms，90% 分位 33.7 ms）；ffmpeg 约 0.3 核 | 同上 |
-| 上面这条路径 ffmpeg 报「non monotonically increasing dts」警告，原因未查；它转出来的色彩矩阵、范围和码流标记都没测 | 〔未核实〕任务 9 第 2、3、4 步核 |
+| 带显式色彩选项的写法 `…,vpp_amf=format=nv12:color_profile=bt709:out_color_range=studio` 加 `h264_amf` 能跑：5 秒 300 帧、59～60 帧/秒（passthrough），退出码 0 | 主控 2026-12-04 晚实测。任务 2 的字符串就用它 |
+| 这条路径的 dts 警告在输出到 null 时是 warning 级，原文形如 `205 >= 205`，偶发（相邻两帧时间戳相等）。两种真实封装下怎样、要不要处理没测；它转出来的色彩矩阵、范围和码流标记也没测 | 前半主控实测；后半〔未核实〕，任务 9 第 1 步、任务 2.1 核 |
+| ffmpeg 对 FLV 默认不补帧：同一个输入，libx264 `-f h264` 出 119 帧（其中 59 帧是补的），`-f flv` 只出 60 帧 | 审查时实测。所以任务 3 在路径没指定帧同步方式、封装是 FLV 时显式写 `-fps_mode cfr` |
+| 虚拟屏的截屏序号会变：内屏关着时虚拟屏是唯一一块屏，`output_idx` 是 0，不是 1；它在桌面上的位置也跟着变 | 主控 2026-12-04 晚实测。计划里的命令和工具一律用 `video.find_output`、`cursor.monitor_rect` 现查 |
 | 失败过的写法：`hwmap=derive_device=amf,vpp_amf`（Function not implemented）、`hwdownload,format=bgra,hwupload,vpp_amf`（Invalid argument） | 主控实测 |
-| `vpp_amf` 有 `color_profile`（bt601 / bt709 / bt2020）、`out_color_range`（studio / full）等选项；`h264_amf` 有 `-async_depth`、`-latency`、`-preencode`、`-aud`；`flv` 封装有 `-flvflags no_duration_filesize` | 本机 `bin\ffmpeg.exe -h filter=vpp_amf`、`-h encoder=h264_amf`、`-h muxer=flv`（只读）。显式写 `color_profile=bt709:out_color_range=studio` 之后能不能跑、转出来对不对〔未核实〕，任务 9 第 1、3 步 |
-| FLV 封装下每帧读够就能交，比裸码流早一个帧间隔；两种封装的片 NAL 逐字节相同；色彩标记（`h264_metadata`）在 FLV 的参数集里照样读得到 | 写计划时用本计划的 `flv.py` 在本机跑过：2 帧/秒的测试源、libx264 软件编码 4 秒（不截屏、不占硬件编码器）。到达时刻：裸码流 0.14 / 0.62 / 1.12 / 1.64 / 2.14 / 2.64 秒，FLV 0.14 / 0.14 / 0.64 / 1.14 / 1.64 / 2.13 秒；7 帧对 7 帧；还原出的码流 ffprobe 读到 `tv / bt709 / bt709 / bt709`。`h264_amf` 的 FLV 输出〔未核实〕，任务 10 |
+| `vpp_amf` 有 `color_profile`（bt601 / bt709 / bt2020）、`out_color_range`（studio / full）等选项；`h264_amf` 有 `-async_depth`、`-latency`、`-preencode`、`-aud`；`flv` 封装有 `-flvflags no_duration_filesize` | 本机 `bin\ffmpeg.exe -h filter=vpp_amf`、`-h encoder=h264_amf`、`-h muxer=flv`（只读）。显式写 `color_profile=bt709:out_color_range=studio` 之后能跑（见上）、转出来对不对〔未核实〕，任务 2.1 |
+| FLV 封装下每帧读够就能交，比裸码流早一个帧间隔；两种封装的片 NAL 逐字节相同；色彩标记（`h264_metadata`）在 FLV 的参数集里照样读得到 | 写计划时用本计划的 `flv.py` 在本机跑过：2 帧/秒的测试源、libx264 软件编码 4 秒（不截屏、不占硬件编码器）。到达时刻：裸码流 0.14 / 0.62 / 1.12 / 1.64 / 2.14 / 2.64 秒，FLV 0.14 / 0.14 / 0.64 / 1.14 / 1.64 / 2.13 秒；7 帧对 7 帧；还原出的码流 ffprobe 读到 `tv / bt709 / bt709 / bt709`。`h264_amf` 的 FLV 输出〔未核实〕，任务 9 第 2、3 步 |
 | 现在的拆帧器（`annexb.AccessUnitSplitter`）已经在看到下一帧开头的几个字节时就交出上一帧，所以裸码流多等的正好是一个帧间隔，不是更多 | 读代码（`feed` 末尾那段） |
 | 里程碑 2 末 iPad 上是 9278c63（按刷新节拍显示、排 2 帧、连续 30 个周期深排就裁一帧）：实截恰好一帧 0.96；编码输出→提交显示中位 44 ms（立即显示时 21 ms）；心跳往返 99% 8.95 ms（立即显示版 4.5 ms）；≥ 3 个周期无新帧 7 分钟里 5 秒 | `docs/notes/step2-m2-acceptance.md` |
-| 里程碑 2 的带内总延迟（翻转→提交显示）：native 60、cpu709，`base` 113.6 ms、`high_25m` 89.4 ms；smooth 82.5 / 84.2 ms。其中「翻转→编码输出」67～94 ms。同一组参数两次各 100 次翻转的中位能差 24 ms | `docs/notes/step2-m2-experiments.md` 第 6 节。所以本里程碑的对比一律 200 次翻转、对照和候选交替各跑两遍 |
+| 里程碑 2 的带内总延迟（翻转→提交显示）：native 60、cpu709，`base` 113.6 ms、`high_25m` 89.4 ms；smooth 82.5 / 84.2 ms。其中「翻转→编码输出」67～94 ms。同一组参数两次各 100 次翻转的中位能差 24 ms | `docs/notes/step2-m2-experiments.md` 第 6 节。所以本里程碑的对比 200 次翻转、对照和候选交替各跑两遍（任务 1 的基线为省时间用 100 次，量出来的噪声底偏大不偏小） |
 | 里程碑 2 排除过的：虚拟屏改 120 Hz（恰好一帧 0.54）、`-async_depth 1`（0.57，当时只看了节奏没看延迟）、iPad 按到达相位自适应取帧（0.91，已回退） | M2 台账 |
 | 自动化手段：iPad 自动截图（`.superpowers/ipad_shot.py`，pymobiledevice3 加开发者映像）；远程启动 App（`pymobiledevice3 developer dvt launch <包名>`，iOS 12 上是冷启动）；独立配置目录的 Edge 在虚拟屏全屏放视频当负载；程序自动切模式和缩放 | M2 台账、验收记录 |
 | `main`（7574ff1）和本工作树的文件内容相同；本地的 `main` 分支是旧的，要从 `origin/main` 拉 | `git diff --stat HEAD origin/main` 无输出 |
@@ -74,10 +77,12 @@
 - 测试要在 WSL 和 Windows 上都通过：
   - WSL（仓库根目录）：`python3 -m unittest discover -s pc/tests -t pc -v`
   - Windows（从 WSL 调）：`WIN="$(wslpath -w "$PWD")" && cd /mnt/c && cmd.exe /c "cd /d $WIN && python -m unittest discover -s pc\tests -t pc -v"`
-- 实施者每个任务都要跑 Windows 上的全量测试，并在回报里**照实写出 WSL 和 Windows 各自的 `Ran N tests` 和跳过数**（本计划写的用例数：WSL 的 Python 3.12 上跳过 10 个；Windows 的 Python 3.14 上不跳过，总数相同）。数字对不上先查原因，不要改期望值凑数。
+- 只动 iPad 端的任务（6、7、8、14）**不跑电脑端的全量测试**：主控可能正在上机量延迟，Windows 上跑全量会抢 CPU、搅乱数字；这几个任务靠 CI 验证。
+- 动电脑端的实施者任务（2、3、4、5、15、16）每个都要跑 Windows 上的全量测试（跑之前问主控此刻有没有在上机测量，有就等它测完），并在回报里**照实写出 WSL 和 Windows 各自的 `Ran N tests` 和跳过数**（本计划写的用例数：WSL 的 Python 3.12 上跳过 10 个；Windows 的 Python 3.14 上不跳过，总数相同）。数字对不上先查原因，不要改期望值凑数。
 - 只有 Windows 才有的东西（`ctypes.windll`、`tkinter` 窗口）必须在函数里才碰，WSL 上导入模块不能报错。
 - 使用者正开着 `python -m usbscreen run` 在用副屏。**实施者不许启动、停止、重启它；不许运行会截屏、开窗口、改显示设置或占用硬件编码器的命令**（`python -m usbscreen run` / `probe` / `measure …` / `offline`、任何直接调 `bin\ffmpeg.exe` 的命令）。实施者只跑单元测试。这些命令都在标了【主控】或【主控 + 使用者】的步骤里。
-- 主控做上机实验时：先停日常副屏再测，测完恢复（任务 1 的对比工具自己会做）；**隐私**：任何录屏、截屏之前先让虚拟屏全屏显示测试图或测试视频，录完只用数字核对内容，核完即删；日志、码流、截图都不进仓库（放 `.superpowers/m3/`，已被忽略）。
+- 截屏序号和虚拟屏在桌面上的位置不写死（内屏关着时序号是 0）：命令里用 `video.find_output` 查到的序号，工具里用 `cursor.monitor_rect`。
+- 主控做上机实验时：先停日常副屏再测，测完恢复（任务 1 的对比工具自己会做，出错也恢复）；起 `run` 做实验时 `--dump-dir` 指到 `.superpowers\m3\dumps`（对比工具默认就是）；**隐私**：任何录屏、截屏之前先让虚拟屏全屏显示测试图或测试视频，录完只用数字核对内容，核完即删；日志、码流、截图都不进仓库（放 `.superpowers/m3/`，已被忽略）。
 - **不整文件替换已有文件。** 改已有文件一律打补丁：里程碑 1、2 的审查修复都在现有代码里，整文件重写会把它们冲掉。现有注释没让改的不删、不缩短。
 - 下面的代码块有两种：整文件（新建的文件）和补丁（` ```diff `，改已有文件）。补丁以仓库在本计划提交时的内容为底，按任务顺序依次生效；可以存成文件用 `git apply`，也可以照着手改，改完的文件必须和补丁的结果一致。
 - 里程碑 1、2 的教训照旧：钩子回调不阻塞不发送；对端关闭后会话 2 秒内结束并写明原因；有意重启编码器时日志里不出现「画面源自行结束」；控制读线程里不做耗时操作。
@@ -92,7 +97,7 @@
 |---|---|---|---|---|
 | 8 | 握手 | 电脑→iPad（只在控制连接） | JSON | 加两个可选字段：`display`（`immediate` / `layer` / `timed` / `contents` / `metal`）、`queue`（1 或 2）。不带、类型不对、取值不认识的，iPad 各自按默认（`layer`、2）处理；旧 App 不看这两个字段 |
 | 12、14 | 帧回报、亮度探测结果 | iPad→电脑 | 字段不变 | `t_present` 的含义从「交给图层的那一刻」改成**目标显示时刻**：按节拍显示时是这个刷新周期的目标时刻，不按节拍时是交出去之后最近的一个刷新时刻。没显示的帧仍填 0 |
-| 5 | 统计 | iPad→电脑 | JSON | 加 `display`（实际生效的显示方式和排队深度，如 `"layer/2"`，不排队的只报 `"immediate"`）、`pong_us_max`（这一秒发一条心跳应答最长花了多少微秒）、`tick_ms_max`（主线程处理一个刷新周期最长花了多少毫秒）、`present_lead_ms`（这一秒各帧「交给图层 → 目标显示时刻」的平均，毫秒）。后两个这一秒没有样本时不带 |
+| 5 | 统计 | iPad→电脑 | JSON | 加 `display`（实际生效的显示方式和排队深度，如 `"layer/2"`，不排队的只报 `"immediate"`）、`pong_us_max`（这一秒发一条心跳应答最长花了多少微秒）、`tick_ms_max`（主线程处理一个刷新周期最长花了多少毫秒）、`present_lead_ms`（这一秒各帧「交给图层 → 目标显示时刻」的平均，毫秒）。后两个这一秒没有样本时不带。另有 `display_error`（请求的显示方式造不出来或某一帧画不出来时的原因文字），只在出了错的那一秒带 |
 
 电脑端日志新增：`PC {...}` 里的 `rtt_up_ms`、`rtt_down_ms`（一次心跳往返拆成的上行、下行）；固定写法 `模式 …，色彩 (…)，缩放 N%，封装 <h264|flv>`（封装排在行尾）、`显示方式 <名字|默认>，排队 <1|2|默认>（…）`、`解释器线程切换间隔 N ms`。
 
@@ -102,7 +107,7 @@
 shared/
   protocol-v2-vectors.json    修改  加 1 条带显示选项的握手样例（24 → 25）
 pc/usbscreen/
-  video.py         修改  Capture 加 pre、fps_mode；CAPTURES 加 vpp；sync_args；CONTAINER、encode_args(container=)；
+  video.py         修改  Capture 加 pre、fps_mode；CAPTURES 加 vpp；sync_args（FLV 下显式固定帧率）；CONTAINER、encode_args(container=)；
                          VideoSource 按命令结尾选拆帧器；（条件任务 15）spaced
   flv.py           新建  FlvSplitter：FLV 字节流 → 一帧一块的 Annex-B
   offline.py       修改  encode_cmd 带上路径的前置参数
@@ -119,22 +124,23 @@ ios/
   Core/Sources/USBScreenCore/DisplayOptions.swift  新建  DisplayKind、DisplayOptions、Vsync.next、YCbCr 系数
   Core/Sources/USBScreenCore/PacingStats.swift     修改  tick_ms_max、present_lead_ms
   Core/Tests/USBScreenCoreTests/CoreTests.swift    修改
-  Sources/Presenters.swift                         新建  Presenter 协议；系统视频图层（立即 / 带时刻）、图层内容、Metal 三种实现
+  Sources/Presenters.swift                         新建  Presenter 协议；系统视频图层（立即 / 带时刻）、图层内容、Metal 三种实现；失败原因
+  Sources/VideoDecoder.swift                       修改  解码输出声明 Metal 兼容
   Sources/Server.swift                             修改  握手内容交给 App；心跳应答耗时；（条件任务 14）控制读线程优先级
-  Sources/App.swift                                修改  显示方式可切；目标显示时刻；每拍耗时
+  Sources/App.swift                                修改  显示方式可切；目标显示时刻；每拍耗时；display_error
 docs/notes/
-  step2-m3-experiments.md     新建（主控）  任务 1、9～13 的数据
+  step2-m3-experiments.md     新建（主控）  任务 1、2.0、2.1、9～13 的数据
   step2-m3-acceptance.md      新建（主控）  验收记录
   step2-measure-procedures.md 修改          加第 12、13 节
 ```
 
-主控工具（不进仓库，放 `.superpowers/m3/`）：`flvprobe.py`（已有）、`ab.py`（任务 1 第 2 步存）、`flvcheck.py`（任务 10）、`vppcolor.py`（任务 9 备用）。
+主控工具（不进仓库，放 `.superpowers/m3/`）：`flvprobe.py`（已有，任务 2.0 第 1 步改成现查截屏序号）、`ab.py`（任务 1 第 2 步存）、`flvcheck.py`（任务 9）、`vppcolor.py`（任务 2.1 备用）。
 
 ---
 
 ### Task 1: 【主控】开分支、存对比工具、量「改动前」的数字
 
-这一任务不派给实施者。要停日常副屏约 15 分钟，做之前跟使用者说一声。
+这一任务不派给实施者。要停日常副屏约 12 分钟，做之前跟使用者说一声。
 
 **Files:**
 - Create: `docs/notes/step2-m3-experiments.md`
@@ -153,16 +159,18 @@ Expected: `git log --oneline -2` 第一行是本计划的提交，第二行是 7
 
 - [ ] **Step 2: 存对比工具**
 
-把下面的脚本存成 `.superpowers/m3/ab.py`（这个目录已被忽略，不进仓库）。它做一件事：按给定的参数跑一轮，出一行能和别的轮次并排比的数字。汇总部分写计划时用假日志试过；起进程、放视频那部分沿用里程碑 2 `pacing_ab.py` 的写法，**第一次跑时先看它打印的两行是否合理**（秒数接近 `--still` / `--video`、电脑每秒帧数在 60 上下）。
+把下面的脚本存成 `.superpowers/m3/ab.py`（这个目录已被忽略，不进仓库）。它做一件事：按给定的参数跑一轮，出一行能和别的轮次并排比的数字。汇总部分写计划时用假日志试过；起进程、放视频那部分沿用里程碑 2 `pacing_ab.py` 的写法，**第一次跑时先看它打印的两行是否合理**（秒数接近 `--still` / `--video`、电脑每秒帧数在 60 上下）。各段的边界记的是日志行号，不比时刻（跨零点也不会错）；虚拟屏在桌面上的位置现查；出错也会恢复日常副屏；解码出错时留存的码流默认放 `.superpowers/m3/dumps`。
 
 ```python
 """里程碑 3 的对比实验一键跑（主控工具，不进仓库）。Windows，pc 目录运行：
 
-    python ..\\.superpowers\\m3\\ab.py <标签> [--latency 次数] [--still 秒] [--video 秒] [--no-restore] -- <给 usbscreen 的参数…>
+    python ..\\.superpowers\\m3\\ab.py <标签> [--latency 次数] [--still 秒] [--video 秒] [--ping 秒] [--no-restore] -- <给 usbscreen 的参数…>
 
 步骤：停掉日常副屏 → （--latency 大于 0 时）measure latency 测带内延迟 → run：先静止 --still 秒，再用独立配置的 Edge
-在虚拟屏全屏放视频 --video 秒 → 两段各出一行汇总，追加到 ..\\.superpowers\\m3\\ab.tsv → 恢复日常副屏。
-不录屏、不截图；虚拟屏上只会出现黑白翻转窗口和测试视频。
+在虚拟屏全屏放视频 --video 秒（0 就不放）→ 两段各出一行汇总，追加到 ..\\.superpowers\\m3\\ab.tsv → 恢复日常副屏（出错也恢复）。
+不录屏、不截图；虚拟屏上只会出现黑白翻转窗口和测试视频。虚拟屏在桌面上的位置运行时现查，不写死。
+--ping：把心跳间隔临时改成这么多秒（查心跳往返用，如 0.1）。这时电脑端每个心跳间隔写一条统计，
+「电脑每秒帧数」一列不能看，只看心跳那几列。
 """
 import datetime
 import os
@@ -172,7 +180,7 @@ import sys
 import time
 
 sys.path.insert(0, ".")
-from usbscreen import measure  # noqa: E402
+from usbscreen import measure, video  # noqa: E402
 
 PY = sys.executable
 FF = r"..\bin\ffmpeg.exe"
@@ -180,8 +188,11 @@ OUT = r"..\.superpowers\m3"
 EDGE = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
 DAILY = r"python -m usbscreen run --mode native --ffmpeg ..\bin\ffmpeg.exe > ..\run-daily.log 2>&1"
 KEYS = ["display", "fps_min", "one_frame_tick_ratio", "stall_seconds", "stall_per_10min", "out2present_ms_p50",
-        "out2present_ms_p95", "present_lead_ms_median", "queue_avg_median", "late_drop", "rtt_ms_p99", "rtt_up_ms_p99",
+        "out2present_ms_p95", "present_lead_ms_median", "queue_avg_median", "late_drop", "rtt_n", "rtt_ms_p99", "rtt_up_ms_p99",
         "rtt_down_ms_p99", "pong_us_max", "tick_ms_max", "hook_cb_us_p99", "decode_errors", "realigns", "keyframe_requests"]
+# 心跳间隔要在进程里改，所以带 --ping 时不走 python -m，改用这一小段启动
+PING_RUN = ("import sys; from usbscreen import control, __main__ as m; "
+            "control.ControlChannel.PING_INTERVAL = float(sys.argv[1]); sys.exit(m.main(sys.argv[2:]))")
 
 
 def kill():
@@ -191,21 +202,33 @@ def kill():
                     "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }; Get-Process ffmpeg -ErrorAction SilentlyContinue | Stop-Process -Force"])
 
 
-def edge(on):
+def screen_origin(args):
+    """虚拟屏左上角在桌面上的位置（放视频的窗口开在这里）。按 --mode 的分辨率现查；查不到退回 (1920, 0)。"""
+    mode = video.MODES[args[args.index("--mode") + 1] if "--mode" in args else "smooth"]
+    try:
+        from usbscreen import cursor
+        return cursor.monitor_rect(mode.width, mode.height)[:2]
+    except Exception as e:
+        print(f"查不到虚拟屏的位置（{e}），按 (1920, 0) 放视频")
+        return 1920, 0
+
+
+def edge(on, origin=(1920, 0)):
     if on:
         prof = os.path.abspath(r"..\.superpowers\m2\edgeprof")
         url = "file:///" + os.path.abspath(r"..\.superpowers\m2\web1080.mp4").replace("\\", "/")
         subprocess.Popen([EDGE, f"--user-data-dir={prof}", "--no-first-run", "--autoplay-policy=no-user-gesture-required",
-                          "--window-position=1920,0", "--kiosk", "--edge-kiosk-type=fullscreen", url])
+                          f"--window-position={origin[0]},{origin[1]}", "--kiosk", "--edge-kiosk-type=fullscreen", url])
     else:
         subprocess.run(["powershell", "-NoProfile", "-Command",
                         "Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" | Where-Object { $_.CommandLine -match 'edgeprof' } | "
                         "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"])
 
 
-def window(lines, t_from, t_to):
-    """日志里时刻（HH:MM:SS）落在 [t_from, t_to] 的行；没有时刻的行不要。"""
-    return [l for l in lines if re.match(r"\d\d:\d\d:\d\d", l) and t_from <= l[:8] <= t_to]
+def line_count(path):
+    """日志现在有几行。各段的边界记行号，不比时刻：跨零点也不会错。"""
+    with open(path, "rb") as f:
+        return f.read().count(b"\n")
 
 
 def fps_per_second(lines):
@@ -215,9 +238,16 @@ def fps_per_second(lines):
     return (n[0], n[len(n) // 2], n[-1]) if n else None
 
 
+def rtt_detail(lines):
+    """心跳往返：90% 分位，和超过 5 ms 的条数 / 总条数。"""
+    rtt = measure.parse_log(lines)[1].get("rtt_ms", [])
+    return f"{measure.percentile(rtt, 90)}", f"{sum(1 for v in rtt if v > 5)}/{len(rtt)}"
+
+
 def row(tag, part, lines):
     s = measure.summarize_log(lines)
-    return [tag, part, str(s["ipad_seconds"]), "/".join(map(str, fps_per_second(lines) or ()))] + [str(s.get(k)) for k in KEYS]
+    return ([tag, part, str(s["ipad_seconds"]), "/".join(map(str, fps_per_second(lines) or ()))]
+            + [str(s.get(k)) for k in KEYS] + list(rtt_detail(lines)))
 
 
 def latency(args, flips):
@@ -240,68 +270,78 @@ def main():
     cut = argv.index("--")
     mine, args = argv[:cut], argv[cut + 1:]
     tag = mine[0]
-    opt = lambda name, default: int(mine[mine.index(name) + 1]) if name in mine else default
-    flips, still, video = opt("--latency", 100), opt("--still", 60), opt("--video", 90)
+    opt = lambda name, default, kind=int: kind(mine[mine.index(name) + 1]) if name in mine else default
+    flips, still, video_s, ping = opt("--latency", 100), opt("--still", 60), opt("--video", 90), opt("--ping", 0.0, float)
+    if "--dump-dir" not in args:
+        args += ["--dump-dir", os.path.join(OUT, "dumps")]      # 解码出错时留存的码流也放进忽略目录
     os.makedirs(OUT, exist_ok=True)
     stamp = datetime.datetime.now().strftime("%m%d-%H%M%S")
+    log_path = os.path.join(OUT, f"ab-{tag}-{stamp}.log")
+    lat_text, marks = "未测", []
     kill()
     time.sleep(2)
-    lat_text = "未测"
-    if flips > 0:
-        segs, n, raw = latency(args, flips)
-        with open(os.path.join(OUT, f"ab-{tag}-{stamp}-latency.txt"), "w", encoding="utf-8") as f:
-            f.write(raw)
-        tot, enc = segs.get("合计：翻转 → 提交显示"), segs.get("翻转 → 编码输出")
-        lat_text = (f"{n} 次 | 翻转→显示 中位/95%/99% {tot[0]}/{tot[1]}/{tot[2]} | 翻转→编码输出 中位 {enc[0]}" if tot and enc
-                    else f"没配成（{n} 次）")
-        kill()
-        time.sleep(2)
-    log_path = os.path.join(OUT, f"ab-{tag}-{stamp}.log")
-    with open(log_path, "w", encoding="utf-8") as f:
-        p = subprocess.Popen([PY, "-m", "usbscreen", "run", "--ffmpeg", FF, *args], stdout=f, stderr=subprocess.STDOUT)
-        try:
-            time.sleep(12)                                  # 连上、首帧、对时
-            t0 = time.strftime("%H:%M:%S")
-            time.sleep(still)
-            t1 = time.strftime("%H:%M:%S")
-            edge(True)
-            time.sleep(8)                                   # 等视频真的放起来
-            t2 = time.strftime("%H:%M:%S")
-            time.sleep(video)
-            t3 = time.strftime("%H:%M:%S")
-        finally:
-            edge(False)
-            p.kill()
+    try:
+        if flips > 0:
+            segs, n, raw = latency(args, flips)
+            with open(os.path.join(OUT, f"ab-{tag}-{stamp}-latency.txt"), "w", encoding="utf-8") as f:
+                f.write(raw)
+            tot, enc = segs.get("合计：翻转 → 提交显示"), segs.get("翻转 → 编码输出")
+            lat_text = (f"{n} 次 | 翻转→显示 中位/95%/99% {tot[0]}/{tot[1]}/{tot[2]} | 翻转→编码输出 中位 {enc[0]}" if tot and enc
+                        else f"没配成（{n} 次）")
             kill()
-    lines = open(log_path, encoding="utf-8", errors="replace").read().splitlines()
-    head = ["标签", "时段", "秒", "电脑每秒帧数 最少/中位/最多"] + KEYS
-    rows = [row(tag, "静止", window(lines, t0, t1)), row(tag, "放视频", window(lines, t2, t3))]
-    tsv = os.path.join(OUT, "ab.tsv")
-    new = not os.path.exists(tsv)
-    with open(tsv, "a", encoding="utf-8") as f:
-        if new:
-            f.write("\t".join(head + ["带内延迟", "参数"]) + "\n")
+            time.sleep(2)
+        origin = screen_origin(args)
+        head = [PY, "-c", PING_RUN, str(ping)] if ping > 0 else [PY, "-m", "usbscreen"]
+        with open(log_path, "w", encoding="utf-8") as f:
+            p = subprocess.Popen([*head, "run", "--ffmpeg", FF, *args], stdout=f, stderr=subprocess.STDOUT)
+            try:
+                time.sleep(12)                                  # 连上、首帧、对时
+                marks.append(line_count(log_path))
+                time.sleep(still)
+                marks.append(line_count(log_path))
+                if video_s > 0:
+                    edge(True, origin)
+                    time.sleep(8)                               # 等视频真的放起来
+                    marks.append(line_count(log_path))
+                    time.sleep(video_s)
+                    marks.append(line_count(log_path))
+            finally:
+                edge(False)
+                p.kill()
+                kill()
+        lines = open(log_path, encoding="utf-8", errors="replace").read().splitlines()
+        head = ["标签", "时段", "秒", "电脑每秒帧数 最少/中位/最多"] + KEYS + ["rtt_ms_p90", "rtt 超过 5 ms 的条数/总条数"]
+        rows = [row(tag, "静止", lines[marks[0]:marks[1]])]
+        if len(marks) == 4:
+            rows.append(row(tag, "放视频", lines[marks[2]:marks[3]]))
+        tsv = os.path.join(OUT, "ab.tsv")
+        new = not os.path.exists(tsv)
+        with open(tsv, "a", encoding="utf-8") as f:
+            if new:
+                f.write("\t".join(head + ["带内延迟", "参数"]) + "\n")
+            for r in rows:
+                f.write("\t".join(r + [lat_text, " ".join(args)]) + "\n")
+        print(f"[{tag}] 参数：{' '.join(args)}\n  带内延迟：{lat_text}")
         for r in rows:
-            f.write("\t".join(r + [lat_text, " ".join(args)]) + "\n")
-    print(f"[{tag}] 参数：{' '.join(args)}\n  带内延迟：{lat_text}")
-    for r in rows:
-        print("  " + r[1] + "：" + "，".join(f"{k} {v}" for k, v in zip(head[2:], r[2:])))
-    print(f"  日志 {log_path}", flush=True)
-    if "--no-restore" not in mine:
-        subprocess.Popen(["cmd", "/c", DAILY], creationflags=0x08000000)
+            print("  " + r[1] + "：" + "，".join(f"{k} {v}" for k, v in zip(head[2:], r[2:])))
+        print(f"  日志 {log_path}", flush=True)
+    finally:
+        if "--no-restore" not in mine:
+            kill()
+            subprocess.Popen(["cmd", "/c", DAILY], creationflags=0x08000000)
 
 
 if __name__ == "__main__":
     main()
 ```
 
-读法：`one_frame_tick_ratio` 是「恰好一帧」的占比；`stall_per_10min` 是「≥ 3 个周期没有新帧」折算到每 10 分钟的秒数；`out2present_ms_*` 是编码输出到显示；`present_lead_ms_median`、`rtt_up_ms_p99`、`rtt_down_ms_p99`、`pong_us_max`、`tick_ms_max`、`display` 要等任务 4 和新 App（任务 7）之后才有数，之前是 `None`。
+读法：`one_frame_tick_ratio` 是「恰好一帧」的占比；`stall_per_10min` 是「≥ 3 个周期没有新帧」折算到每 10 分钟的秒数；`out2present_ms_*` 是编码输出到显示；`present_lead_ms_median`、`rtt_up_ms_p99`、`rtt_down_ms_p99`、`pong_us_max`、`tick_ms_max`、`display` 要等任务 4 和新 App（任务 7）之后才有数，之前是 `None`。末尾两列 `rtt_ms_p90`、「超过 5 ms 的条数 / 总条数」是心跳往返的细看，配 `--ping 0.1` 用（任务 13 第 6 步）。
 
 - [ ] **Step 3: 量改动前**
 
-Run（Windows 命令提示符，`pc` 目录）: `python ..\.superpowers\m3\ab.py base-native --latency 200 --still 60 --video 90 --no-restore -- --mode native`
-Run: `python ..\.superpowers\m3\ab.py base-smooth --latency 200 --still 60 --video 90 --no-restore -- --mode smooth`
-Run: `python ..\.superpowers\m3\ab.py base-native2 --latency 200 --still 60 --video 90 -- --mode native`（第二遍 native：看同一组参数两遍差多少，这就是后面判「有没有收益」的噪声底；跑完自动恢复日常副屏）
+Run（Windows 命令提示符，`pc` 目录）: `python ..\.superpowers\m3\ab.py base-native --latency 100 --still 60 --video 90 --no-restore -- --mode native`
+Run: `python ..\.superpowers\m3\ab.py base-smooth --latency 100 --still 60 --video 90 --no-restore -- --mode smooth`
+Run: `python ..\.superpowers\m3\ab.py base-native2 --latency 100 --still 60 --video 90 -- --mode native`（第二遍 native：看同一组参数两遍差多少，这就是后面判「有没有收益」的噪声底；跑完自动恢复日常副屏）
 Expected: 每轮两行（静止、放视频）加一行带内延迟。native 的量级应和里程碑 2 接近：翻转→显示中位 90 ms 上下，恰好一帧 0.96 上下。差得远先查原因（iPad 上是不是 9278c63、虚拟屏是不是 2048×1536 @ 200%）。
 
 - [ ] **Step 4: 写实验记录第 1 节并提交**
@@ -314,7 +354,7 @@ Expected: 每轮两行（静止、放视频）加一行带内延迟。native 的
 ## 1. 改动前（<日期>）
 
 被测版本：电脑端 `m3-latency` 分支（任务 1，代码同 main 7574ff1），iPad App 构建号 `9278c63`。
-工具：`.superpowers/m3/ab.py`（不进仓库）：停日常副屏 → `measure latency` 200 次翻转 → 静止 60 秒 → Edge 在虚拟屏全屏放 1080p 视频 90 秒。
+工具：`.superpowers/m3/ab.py`（不进仓库）：停日常副屏 → `measure latency` 100 次翻转 → 静止 60 秒 → Edge 在虚拟屏全屏放 1080p 视频 90 秒。
 口径：这一节的「提交显示」是交给图层的那一刻（旧口径）。
 
 ### 1.1 现在的「60 帧」里有多少真实新画面（主控 2026-12-04，`-fps_mode passthrough`，2048×1536，各 15 秒）
@@ -339,6 +379,64 @@ Run: `git commit -m "M3 experiments: baseline latency and pacing before any chan
 
 ---
 
+### Task 2.0: 【主控】`vpp` 的写法能不能跑、每秒出几张；补帧关掉会怎样
+
+不派给实施者，排在任务 2 之前：先确认要写进代码的那个滤镜字符串在这台机器上起得来。不连 iPad，用 `.superpowers/m3/flvprobe.py`。要停日常副屏。结果写进实验记录第 2 节（出帧）和第 4 节（补帧）。
+
+**Files:**
+- Modify: `docs/notes/step2-m3-experiments.md`（第 2 节前半、第 4 节）
+
+**Interfaces:**
+- Produces: `vpp 的滤镜尾部 = vpp_amf=format=nv12:color_profile=bt709:out_color_range=studio`（任务 2 照这个写）；`dup_frames 保持 1`；放视频时帧间隔的分布（任务 13 第 5 步判断要不要派任务 15 的依据）。
+
+已经有的结果（主控 2026-12-04 晚实测，直接记进记录）：带显式色彩选项的写法能跑，native 下 5 秒 300 帧、59～60 帧/秒（`-fps_mode passthrough`），退出码 0。**任务 2 的字符串不用改。** 下面两步补齐剩下的数。
+
+- [ ] **Step 1: 把 `flvprobe.py` 里写死的截屏序号改成现查**
+
+虚拟屏的截屏序号会变（内屏关着时虚拟屏是唯一一块屏，序号是 0，不是 1）。`flvprobe.py` 里 `SRC`、`B` 两处的 `output_idx=1` 改成运行时查，`edge()` 里窗口位置同理：
+
+```python
+IDX = video.find_output(FF, 2048, 1536)          # 测 smooth 时换成 1600, 1200
+B = f"ddagrab=output_idx={IDX}:framerate=60:draw_mouse=0"
+```
+
+`edge()` 里的 `--window-position=1920,0` 换成虚拟屏左上角的实际位置（`from usbscreen import cursor`，`cursor.monitor_rect(2048, 1536)[:2]`）。本计划里凡是直接写 ffmpeg 命令的地方，截屏序号一律现查，不写死。
+
+- [ ] **Step 2: 一次跑完出帧数和补帧**
+
+末尾的调用换成（`D`、`P` 是它里面已有的变量；`B0` 是关掉 ddagrab 补帧的截屏源）：
+
+```python
+T = "vpp_amf=format=nv12:color_profile=bt709:out_color_range=studio"
+B0 = B + ":dup_frames=0"
+run("annexb", P, "静止 vpp 补帧开", B + "," + T, D)
+run("annexb", P, "静止 vpp 补帧关", B0 + "," + T, D)
+edge(True)
+run("annexb", P, "放视频 vpp 补帧开", B + "," + T, D)
+run("annexb", P, "放视频 vpp 补帧关", B0 + "," + T, D)
+edge(False)
+```
+
+native 跑完再跑 smooth 的「补帧开」两行：先用 `python -m usbscreen run --mode smooth --ffmpeg ..\bin\ffmpeg.exe` 起一下再停（它会把虚拟屏切到 1600×1200、缩放 150%），`IDX` 按 1600×1200 重查，测完用 `--mode native` 同样起一下切回来。
+
+Expected（要核的假设）：「补帧开」两行约 900 帧（15 秒 × 60），静止时「14～20ms 的间隔」八成以上；「静止 补帧关」只有几帧（画面不变就不出帧）；放视频时两者接近。
+
+- [ ] **Step 3: 结论并写记录**
+
+| 看到的 | 结论 |
+|---|---|
+| 和预期一致 | `dup_frames` 保持默认的 1。关掉的话静止时没有帧：iPad 连续 2 秒没有帧解出来会要完整帧（`VideoDecoder.checkStall`），等于静止时每 2 秒重启一次编码器；规格 6.5 也要求保留（靠后续帧把静止画面补清楚）。不改代码 |
+| 「静止 补帧开」明显不到 60 张 | ddagrab 自己没按 60 出：记下数字，**停下汇报**（后面的「恰好一帧」上不去就是这里的原因） |
+| 放视频时每秒帧数最少的那一秒低于 58 | 记下，任务 10 第 2 步按「帧数不够」走 |
+| 放视频时「补帧关」的间隔明显比「补帧开」匀 | 记下两者的 p10 / p50 / p90 和「< 5 ms」占比；补帧开着时 ddagrab 的定时器和桌面刷新在打架。不在这里改，带进任务 13 第 5 步的选法 |
+
+六行原样贴进实验记录（第 2 节放出帧数，第 4 节放补帧的对比和结论）。
+
+Run: `git add docs/notes/step2-m3-experiments.md`
+Run: `git commit -m "M3 experiments: vpp frame counts; turning frame duplication off leaves a still screen with no frames" -m "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"`
+
+---
+
 ### Task 2: 截屏路径加 `vpp`（画面不出显存）；路径自带前置参数和帧同步方式
 
 **Files:**
@@ -354,9 +452,9 @@ Run: `git commit -m "M3 experiments: baseline latency and pacing before any chan
   - `video.CAPTURES["vpp"]`；`--capture vpp` 自动可选（命令行的可选值取自这张表）。
   - `video.sync_args(capture) -> list`；`ffmpeg_cmd` 把它放在 `-c:v` 之前。`encode_args` 的返回值不变（不含 `-fps_mode`，离线筛选自己写了一份）。
   - `video.file_filter("vpp")` = `"format=bgra,hwupload," + tail`；`offline.encode_cmd` 把路径的 `pre` 放在输入之前。
-- 默认值不动：`CAPTURE` 仍是 `"cpu709"`，三条旧路径的命令和原来逐项相同（有测试盯着）。`vpp` 成不成默认由任务 9 判、任务 16 改。
+- 默认值不动：`CAPTURE` 仍是 `"cpu709"`，三条旧路径的命令和原来逐项相同（有测试盯着）。`vpp` 成不成默认由任务 2.1、10 判，任务 16 改。
 
-说明：`vpp` 条目里写的滤镜是 `vpp_amf=format=nv12:color_profile=bt709:out_color_range=studio`，主控实测跑通的是不带后两个选项的 `vpp_amf=format=nv12`。带上是因为规格 6.4 要求转色写明矩阵和范围；带上之后能不能跑、颜色对不对，任务 9 第 1、3 步核，不对就在任务 16 改这一行。
+说明：`vpp` 条目里写的滤镜是 `vpp_amf=format=nv12:color_profile=bt709:out_color_range=studio`（规格 6.4 要求转色写明矩阵和范围）。这个写法主控已实测能跑（任务 2.0）；转出来的颜色对不对由任务 2.1 的颜色关卡核，不对就在任务 16 改这一行。
 
 - [ ] **Step 1: 改测试（先红）**
 
@@ -556,6 +654,106 @@ Run: `git commit -m "PC: add the vpp capture path (GPU colour conversion, frames
 
 ---
 
+### Task 2.1: 【主控】`vpp` 的颜色关卡
+
+不派给实施者，紧跟任务 2 做（要用任务 2 的 `--capture vpp`）。颜色不对的话后面拿 `vpp` 量出来的延迟都白量，所以排在所有对比之前。iPad 上还是 9278c63，够用。要停日常副屏。结果写进实验记录第 2 节后半。
+
+**Files:**
+- Modify: `docs/notes/step2-m3-experiments.md`（第 2 节后半）
+- Create（不进仓库，备用）: `.superpowers/m3/vppcolor.py`
+
+**Interfaces:**
+- Consumes: 任务 2 的 `--capture vpp`、`.superpowers/ipad_shot.py`、`.superpowers/shot_colors.py`。
+- Produces: `颜色关卡 = 通过 / 不过`（任务 10 第 2 步、任务 16 用）；不过时 `vpp` 实际转成了什么。
+
+- [ ] **Step 1: 第一、二项（不上 iPad）：标记读不读得到、转出来是不是 BT.709 有限范围**
+
+Run: `python -m usbscreen offline --paths --capture vpp --size 2048x1536 --fps 30 --ffmpeg ..\bin\ffmpeg.exe --out ..\.superpowers\m3\paths`
+Run: `..\bin\ffprobe.exe -v error -select_streams v:0 -show_entries stream=profile,level,color_range,color_space,color_transfer,color_primaries -of default=nw=1 ..\.superpowers\m3\paths\path-vpp.h264`
+Expected: 第一条打印 `vpp | 能用 | bt709 有限范围（偏差 ≤ 3，次优 ≥ 偏差 + 3） | 线对对比度 1.0/1.0/1.0 上下 | …`；第二条读到 `color_range=tv`、`color_space=bt709`、`color_transfer=bt709`、`color_primaries=bt709`。
+
+`vpp | 不能用：…`（测试图是内存里的帧，要先 `hwupload` 才能进 `vpp_amf`，这一步在这个 ffmpeg 上可能不通，和主控试过的 `hwdownload,…,hwupload,vpp_amf` 是同一类失败）时换实截的办法，并把「offline 下 vpp 不通」记下来（任务 16 要用）：把下面的脚本存成 `.superpowers/m3/vppcolor.py`，停掉日常副屏后跑 `python ..\.superpowers\m3\vppcolor.py vpp`。它在虚拟屏上全屏放测试图、用这条路径实截 3 秒（截屏序号现查）、读最后一帧的色条、读码流标记，然后删掉码流（没实跑过，第一次跑先看它有没有报错）。
+
+```python
+"""vpp 路径转出来的颜色（主控工具，不进仓库；只在 offline --paths 走不通时用）。Windows，pc 目录运行，先停日常副屏：
+
+    python ..\\.superpowers\\m3\\vppcolor.py [截屏路径名，默认 vpp]
+
+做法：虚拟屏全屏显示测试图 → 用这条路径实截 3 秒存成码流 → 关掉测试图 → 取最后一帧（不做范围换算）读 8 条色条，
+判是哪种矩阵和范围 → ffprobe 读码流里的色彩标记 → 删掉码流和取出的帧。屏幕上只有测试图，没有别的内容。
+"""
+import os
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, ".")
+from usbscreen import measure_ui, offline, quality, video  # noqa: E402
+
+FF, FP = r"..\bin\ffmpeg.exe", r"..\bin\ffprobe.exe"
+OUT = r"..\.superpowers\m3"
+name = sys.argv[1] if len(sys.argv) > 1 else "vpp"
+mode = video.MODES["native"]
+w, h = mode.width, mode.height
+enc, raw = os.path.join(OUT, "vppcolor.h264"), os.path.join(OUT, "vppcolor.yuv")
+chart = subprocess.Popen([sys.executable, "-m", "usbscreen", "measure", "chart", "--mode", "native"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+try:
+    time.sleep(4)
+    cmd = video.ffmpeg_cmd(FF, video.find_output(FF, w, h), fps=10, capture=name)
+    cmd = cmd[:-1] + ["-t", "3", "-y", enc]
+    r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+finally:
+    chart.kill()
+if r.returncode:
+    raise SystemExit("实截失败：" + r.stderr[-400:])
+try:
+    subprocess.run([FF, "-hide_banner", "-loglevel", "error", "-y", "-i", enc, "-f", "rawvideo", "-pix_fmt", "yuv420p", raw],
+                   check=True)
+    size = w * h * 3 // 2
+    with open(raw, "rb") as f:
+        f.seek(-size, os.SEEK_END)
+        yuv = f.read(size)
+    ranked = quality.classify_bars(offline.bar_samples(yuv, w, h), measure_ui.BARS)
+    for err, matrix, full in ranked[:2]:
+        print(f"{matrix} {'全' if full else '有限'}范围：色条最大偏差 {err}")
+    print("线对对比度和图案 PSNR：", offline.chart_metrics(yuv[:w * h], w, h, ranked[0][1], ranked[0][2]))
+    tags = subprocess.run([FP, "-v", "error", "-select_streams", "v:0", "-show_entries",
+                           "stream=profile,level,color_range,color_space,color_transfer,color_primaries",
+                           "-of", "default=nw=1", enc], capture_output=True, text=True).stdout
+    print(tags)
+finally:
+    for path in (enc, raw):
+        if os.path.exists(path):
+            os.remove(path)
+```
+
+| 结果 | 结论 |
+|---|---|
+| 色条最接近 bt709 有限、偏差 ≤ 3、次优偏差至少大 3；标记四项都对 | 第一、二项通过 |
+| 最接近的是 bt601 或全范围 | 用临时脚本把滤镜尾部换成不带色彩选项的 `vpp_amf=format=nv12` 再测一次（照里程碑 2 `.superpowers/m2/run_bgra.py` 的写法：`video.CAPTURES["vpp"] = video.CAPTURES["vpp"]._replace(tail="vpp_amf=format=nv12")`，然后 `m.main([...])`）；两种写法都不是 bt709 有限 → 颜色关卡不过（协议和 iPad 只认 BT.709 有限） |
+| 标记读不到或不对 | `h264_metadata` 对这条路径出的码流不起作用：**停下汇报** |
+
+- [ ] **Step 2: 第三项（上 iPad）：回传和截图**
+
+Run: `python -m usbscreen measure fidelity --mode native --capture vpp --ffmpeg ..\bin\ffmpeg.exe`
+Expected: `色条：最接近 bt709 有限范围，最大偏差 ≤ 3`；`一致：正文最佳、色条、配置 都是 bt709 有限`；停下后 0.5 s 正文亮度 PSNR ≥ 40 dB（里程碑 2 的 cpu709 是 59～61 dB，低于 55 要记一笔）；线对对比度三项 ≥ 0.98。
+
+再起一个用 `vpp` 的副屏（`python -m usbscreen run --mode native --capture vpp --ffmpeg ..\bin\ffmpeg.exe --dump-dir ..\.superpowers\m3\dumps`），截图量色条和灰阶，截完停掉：
+
+Run: `python ..\.superpowers\ipad_shot.py ..\.superpowers\shots\m3-vpp.png --mode native`
+Run: `python ..\.superpowers\shot_colors.py ..\.superpowers\shots\m3-vpp.png 2048 1536`
+Expected: 色条每通道与纯色差 ≤ 8，灰阶每级与 32、64、…、224 差 ≤ 6（里程碑 2 的线；当时实测差 ≤ 3 和 ≤ 1）。
+
+- [ ] **Step 3: 结论并写记录**
+
+三项都过 = **颜色关卡通过**，往下做。不过：`vpp` 不能做默认，任务 9、10 里的 `<路径>` 换成 `cpu709`（FLV 和显示方式照测），`vpp` 只留作可选。三项的原始输出贴进实验记录第 2 节。
+
+Run: `git add docs/notes/step2-m3-experiments.md`
+Run: `git commit -m "M3 experiments: colour gate for the vpp capture path" -m "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"`
+
+---
+
 ### Task 3: 输出封装可选 FLV：每帧读够就交，不等下一帧
 
 **Files:**
@@ -569,9 +767,10 @@ Run: `git commit -m "PC: add the vpp capture path (GPU colour conversion, frames
 
 **Interfaces:**
 - Consumes: 任务 2 之后的 `video.py`（`sync_args`、`encode_args`、`ffmpeg_cmd`）。
+- **封装和补帧有牵连**：ffmpeg 对裸码流默认按固定帧率补帧，对 FLV 默认不补（同一个输入，libx264 实测 `-f h264` 出 119 帧其中 59 帧是补的，`-f flv` 只出 60 帧）。所以 `sync_args(capture, container)`：路径自己没指定帧同步方式、封装又是 FLV 时，显式写 `-fps_mode cfr`，否则 `cpu709` 这类路径一换封装帧数掉一半。路径自己指定了的（`vpp` 的 passthrough）照路径的来。
 - Produces:
   - `flv.FlvSplitter`：`feed(bytes) -> [一帧的 Annex-B 字节]`、`flush() -> []`，和 `annexb.AccessUnitSplitter` 同一个接口；流不对抛 `flv.FlvError`（`ValueError` 的子类）。参数集拼在它后面第一帧的前面，所以下游 `video.split_frame`、`StreamTap`、`FileSource`、回放文件都不用改。
-  - `video.CONTAINERS = ("h264", "flv")`、`video.CONTAINER = "h264"`（默认不动，任务 16 改）；`video.encode_args(…, container="h264")`；`video.ffmpeg_cmd(…, container=None)`（`None` 取 `CONTAINER`）。
+  - `video.CONTAINERS = ("h264", "flv")`、`video.CONTAINER = "h264"`（默认不动，任务 16 改）；`video.encode_args(…, container="h264")`；`video.ffmpeg_cmd(…, container=None)`（`None` 取 `CONTAINER`）；`video.sync_args(capture, container="h264")`。
   - `VideoSource(cmd)`：`cmd` 以 `-f flv <输出>` 结尾就用 `FlvSplitter`，否则照旧。流不是 FLV 时结束迭代，原因进 `stderr_tail()`。
   - 命令行 `--container {h264,flv}`；「模式 …」那行日志末尾加 `，封装 <名字>`。
 - 发给 iPad 的消息一个字节都不变：仍是「画面配置」带 SPS、PPS，「画面帧」带长度前缀的片 NAL。
@@ -726,7 +925,7 @@ if __name__ == "__main__":
 diff --git a/pc/tests/test_video_cmd.py b/pc/tests/test_video_cmd.py
 --- a/pc/tests/test_video_cmd.py
 +++ b/pc/tests/test_video_cmd.py
-@@ -136,6 +136,28 @@
+@@ -136,6 +136,44 @@
                                                           "-maxrate", "20M"])
              self.assertEqual(video.encode_args(bitrate_m=10)[6:10], ["-b:v", "10M", "-maxrate", "15M"])
  
@@ -739,9 +938,25 @@ diff --git a/pc/tests/test_video_cmd.py b/pc/tests/test_video_cmd.py
 +        self.assertNotIn("-bsf:v", plain)
 +        self.assertEqual(plain[plain.index("-g") + 2:], ["-flush_packets", "1", "-flvflags", "no_duration_filesize",
 +                                                         "-f", "flv", "pipe:1"])
++        self.assertEqual(plain[plain.index("-c:v") - 2:plain.index("-c:v")], ["-fps_mode", "cfr"])
 +        self.assertEqual(video.encode_args(container="flv")[-2:], ["-f", "flv"])
-+        vpp = video.ffmpeg_cmd("f", 1, capture="vpp", container="flv")       # 和截屏路径互不相干，可以任意组合
++        vpp = video.ffmpeg_cmd("f", 1, capture="vpp", container="flv")       # 路径自己定了帧同步方式的，照路径的来
 +        self.assertEqual((vpp[14:16], vpp[-3:]), (["-fps_mode", "passthrough"], ["-f", "flv", "pipe:1"]))
++        self.assertEqual(vpp.count("-fps_mode"), 1)
++
++    def test_flv_keeps_constant_frame_rate_for_paths_that_rely_on_duplicated_frames(self):
++        # ffmpeg 对裸码流默认按固定帧率补帧，对 FLV 默认不补：路径没指定帧同步方式时，换成 FLV 要显式写 cfr，
++        # 否则出不满 60 张的路径（cpu709 等）帧数会掉一半
++        for name in ("cpu", "cpu709", "bgra"):
++            with self.subTest(name):
++                cmd = video.ffmpeg_cmd("f", 1, capture=name, container="flv")
++                i = cmd.index("-fps_mode")
++                self.assertEqual(cmd[i:i + 3], ["-fps_mode", "cfr", "-c:v"])
++                self.assertLess(cmd.index("-i"), i)                           # 输出选项，在输入之后
++                self.assertNotIn("-fps_mode", video.ffmpeg_cmd("f", 1, capture=name, container="h264"))
++        self.assertEqual(video.sync_args("cpu709"), [])
++        self.assertEqual(video.sync_args("cpu709", "flv"), ["-fps_mode", "cfr"])
++        self.assertEqual(video.sync_args("vpp", "flv"), ["-fps_mode", "passthrough"])
 +
 +    def test_container_default_is_read_at_call_time_and_checked(self):
 +        self.assertEqual((video.CONTAINERS, video.CONTAINER), (("h264", "flv"), "h264"))
@@ -866,7 +1081,7 @@ diff --git a/pc/tests/test_main_supervise.py b/pc/tests/test_main_supervise.py
 ```
 
 Run: `python3 -m unittest discover -s pc/tests -t pc 2>&1 | tail -3`
-Expected: `FAILED (failures=5, errors=3, skipped=10)`（`tests.test_flv` 整个导入失败算 1 个报错；`test_scale_is_logged_…`、`test_smooth_scale_note` 两个旧用例也红，因为它们现在要求行尾有封装）。
+Expected: `FAILED (failures=5, errors=7, skipped=10)`（`tests.test_flv` 整个导入失败算 1 个报错；`test_scale_is_logged_…`、`test_smooth_scale_note` 两个旧用例也红，因为它们现在要求行尾有封装）。
 
 - [ ] **Step 2: 实现拆帧器**
 
@@ -1009,12 +1224,13 @@ diff --git a/pc/usbscreen/video.py b/pc/usbscreen/video.py
  
  _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
  
-@@ -69,6 +70,12 @@
+@@ -69,6 +70,13 @@
              "-frame_skipping", "0", "-filler_data", "0"]
  
  
 +# ffmpeg 输出用哪种封装。"h264" 是裸 Annex-B：一帧收没收完要等下一帧的开头出现才知道，每帧多等一个帧间隔。
 +# "flv" 每帧自带长度，读够就交（flv.FlvSplitter）；发给 iPad 的内容不变。
++# 封装还影响 ffmpeg 补不补帧，见 sync_args。
 +CONTAINERS = ("h264", "flv")
 +CONTAINER = "h264"
 +
@@ -1022,7 +1238,25 @@ diff --git a/pc/usbscreen/video.py b/pc/usbscreen/video.py
  def path_color(capture=None):
      """这条截屏路径的 (色彩矩阵, 范围)，填进画面配置消息。"""
      return CAPTURES[CAPTURE if capture is None else capture].color
-@@ -95,23 +102,32 @@
+@@ -81,9 +89,14 @@
+     return ["-fflags", "nobuffer", *c.pre, "-f", "lavfi", "-i", graph]
+ 
+ 
+-def sync_args(capture):
+-    """这条路径的帧同步参数（输出选项，放在 -c:v 之前）；用 ffmpeg 默认时是空表。"""
+-    mode = CAPTURES[capture].fps_mode
++def sync_args(capture, container="h264"):
++    """这条路径的帧同步参数（输出选项，放在 -c:v 之前）；用 ffmpeg 默认时是空表。
++
++    路径自己没指定时，裸码流不写（ffmpeg 对它默认按固定帧率补帧）；FLV 要显式写 cfr：
++    ffmpeg 对 FLV 默认不补帧（同一个输入，-f h264 出 119 帧其中 59 帧是补的，-f flv 只出 60 帧），
++    不写的话 cpu709 这类出不满 60 张的路径一换封装，iPad 收到的帧数就掉一半。
++    """
++    mode = CAPTURES[capture].fps_mode or ("cfr" if container == "flv" else None)
+     return ["-fps_mode", mode] if mode else []
+ 
+ 
+@@ -95,23 +108,32 @@
      return "format=bgra,hwupload," + tail   # 显卡内的路径：文件输入先上传成显卡帧（要配这条路径的 pre 参数）
  
  
@@ -1057,11 +1291,11 @@ diff --git a/pc/usbscreen/video.py b/pc/usbscreen/video.py
 +    container = CONTAINER if container is None else container
      return [ffmpeg, "-hide_banner", "-loglevel", "error", *capture_args(capture, output_idx, fps),
 -            *sync_args(capture), *encode_args(bitrate_m, enc_args, capture), "pipe:1"]
-+            *sync_args(capture), *encode_args(bitrate_m, enc_args, capture, container), "pipe:1"]
++            *sync_args(capture, container), *encode_args(bitrate_m, enc_args, capture, container), "pipe:1"]
  
  
  def parse_resolution(log):
-@@ -264,7 +280,8 @@
+@@ -264,7 +286,8 @@
      def __init__(self, cmd):
          self._p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     bufsize=0, creationflags=_NO_WINDOW)
@@ -1071,7 +1305,7 @@ diff --git a/pc/usbscreen/video.py b/pc/usbscreen/video.py
          self._err = collections.deque(maxlen=50)
          threading.Thread(target=self._drain_stderr, daemon=True).start()
  
-@@ -291,7 +308,12 @@
+@@ -291,7 +314,12 @@
              if not chunk:
                  yield from self._splitter.flush()
                  return
@@ -1126,9 +1360,9 @@ diff --git a/pc/usbscreen/__main__.py b/pc/usbscreen/__main__.py
 - [ ] **Step 4: 全量测试**
 
 Run: `python3 -m unittest discover -s pc/tests -t pc 2>&1 | tail -3`
-Expected: `Ran 416 tests`，`OK (skipped=10)`
+Expected: `Ran 417 tests`，`OK (skipped=10)`
 Run（Windows）: 同上
-Expected: `Ran 416 tests`，`OK`
+Expected: `Ran 417 tests`，`OK`
 
 - [ ] **Step 5: 提交**
 
@@ -1278,7 +1512,7 @@ diff --git a/pc/tests/test_main_supervise.py b/pc/tests/test_main_supervise.py
 ```
 
 Run: `python3 -m unittest discover -s pc/tests -t pc 2>&1 | tail -3`
-Expected: `Ran 424 tests`，`FAILED (errors=6, skipped=10)`。
+Expected: `Ran 425 tests`，`FAILED (errors=6, skipped=10)`。
 
 - [ ] **Step 2: 实现**
 
@@ -1423,9 +1657,9 @@ diff --git a/pc/usbscreen/__main__.py b/pc/usbscreen/__main__.py
 - [ ] **Step 3: 全量测试**
 
 Run: `python3 -m unittest discover -s pc/tests -t pc 2>&1 | tail -3`
-Expected: `Ran 424 tests`，`OK (skipped=10)`
+Expected: `Ran 425 tests`，`OK (skipped=10)`
 Run（Windows）: 同上
-Expected: `Ran 424 tests`，`OK`
+Expected: `Ran 425 tests`，`OK`
 
 - [ ] **Step 4: 提交**
 
@@ -1601,7 +1835,7 @@ diff --git a/pc/tests/test_main_supervise.py b/pc/tests/test_main_supervise.py
 ```
 
 Run: `python3 -m unittest discover -s pc/tests -t pc 2>&1 | tail -3`
-Expected: `Ran 429 tests`，`FAILED (failures=1, errors=4, skipped=10)`。
+Expected: `Ran 430 tests`，`FAILED (failures=1, errors=4, skipped=10)`。
 
 - [ ] **Step 2: 实现**
 
@@ -1731,9 +1965,9 @@ diff --git a/pc/usbscreen/__main__.py b/pc/usbscreen/__main__.py
 - [ ] **Step 3: 全量测试**
 
 Run: `python3 -m unittest discover -s pc/tests -t pc 2>&1 | tail -3`
-Expected: `Ran 429 tests`，`OK (skipped=10)`
+Expected: `Ran 430 tests`，`OK (skipped=10)`
 Run（Windows）: 同上
-Expected: `Ran 429 tests`，`OK`
+Expected: `Ran 430 tests`，`OK`
 
 - [ ] **Step 4: 提交（不推送）**
 
@@ -1757,6 +1991,7 @@ Run: `git commit -m "PC: display kind and queue depth ride in the control hello;
   - `Vsync.next(after:lastTarget:period:) -> Double`。
   - `YCbCr.shaderParams(bt709:fullRange:lumaWidth:) -> [Float]`（8 个数）、`YCbCr.rgb(y:cb:cr:bt709:fullRange:)`。
   - `PacingStats.tickTook(ms:)`、`PacingStats.presented(leadMs:)`；`take()` 在有样本时多出 `tick_ms_max`、`present_lead_ms`，没样本时不带（已有用例里按键集合断言的地方不受影响）。
+- 本任务只动 iPad 端：**实施者不跑电脑端的全量测试**（主控可能正在上机量延迟，Windows 上跑全量会抢 CPU、搅乱数字）。验证靠 CI。
 - 这些都不依赖 UIKit，`swift test` 能跑。测试里色彩的码值和期望写计划时用 Python 验算过；Swift 代码没有在本机编译过，以 CI 为准。
 
 - [ ] **Step 1: 改测试**
@@ -2079,6 +2314,7 @@ Expected: `core-tests` 通过（原有 39 个加本任务 13 个，共 52 个用
   - `ServerDelegate.serverControlUp(_ peer: [String: Any])`（签名变了：带上电脑的握手内容）；`Server.takePongUsMax() -> Int`。
   - App：每个控制会话按握手里的 `display` / `queue` 换显示方式（`applyDisplay`）；不带就是 `DisplayOptions.standard`，行为和现在装着的 9278c63 一样。
   - 帧回报和亮度探测结果里的 `t_present` 改报目标显示时刻；每秒统计多出 `display`、`pong_us_max`、`tick_ms_max`、`present_lead_ms`。
+- 本任务只动 iPad 端：**实施者不跑电脑端的全量测试**（主控可能正在上机量延迟，Windows 上跑全量会抢 CPU、搅乱数字）。验证靠 CI。
 - 行为要点（审查时对着看）：
   - 排队的元素从「包好的样本」换成解码输出本身（`FramePacer<VideoDecoder.Output>`），包样本挪到显示那一刻由 presenter 做。里程碑 2 的规则都保留：超深挤掉的、长期深排被裁掉的、暂停或换世代时清掉的帧照「没显示」回报（`t_present = 0`），被挤掉和裁掉的不参与亮度探测。
   - 换显示方式只发生在新控制会话建立时（`serverControlUp` 排到主线程的那段里），那时排队的帧已清空。
@@ -2528,14 +2764,20 @@ Expected: `core-tests`、`build` 都通过，产物 `USBSecondScreen-ipa` 的 `U
 
 ---
 
-### Task 8: iPad App：另两条显示路径（直接设图层内容、Metal 自己画）
+### Task 8: iPad App：另两条显示路径（Metal 自己画；直接设图层内容为可选项）；失败原因让电脑端看得到
 
 **Files:**
 - Modify: `ios/Sources/Presenters.swift`
+- Modify: `ios/Sources/VideoDecoder.swift`
+- Modify: `ios/Sources/App.swift`
 
 **Interfaces:**
 - Consumes: 任务 7 的 `Presenter`、`Presenters.make`；任务 6 的 `YCbCr.shaderParams`。
-- Produces: `ContentsPresenter`、`MetalPresenter`（`init?()`，这台设备造不出来时返回 `nil`，App 退回 `layer`，统计里的 `display` 会如实报 `layer/…`）。握手里的 `contents`、`metal` 从此生效。
+- Produces: `MetalPresenter`（`init?()`，这台设备造不出来时返回 `nil`，App 退回 `layer`，统计里的 `display` 会如实报 `layer/…`）、`ContentsPresenter`。握手里的 `metal`、`contents` 从此生效。
+- **优先级：Metal 在前。** 里程碑 7 必须用它；`contents` 是可选项，CI 上它单独出问题而一时修不好时，可以让 `Presenters.make(.contents)` 先返回 `nil` 并在回报里写明，不要卡住 Metal。
+- **失败要远程看得到**（iPad 上没有日志可翻）：`Presenters.fail(文字)` / `Presenters.takeError()`。着色器编不过、渲染管线或纹理缓存建不起来、某一帧转不成纹理、拿不到可绘制对象，都把原因（含系统给的错误文字或返回码）记下；App 每秒取走放进统计的 `display_error`，电脑端日志的 `iPad {…}` 行里就有。没有失败时不带这个键。
+- 解码输出的画面属性加 `kCVPixelBufferMetalCompatibilityKey: true`（`VideoDecoder.configure` 建会话的那张表）：不声明的话零拷贝成纹理可能失败。对别的显示路径没有影响〔未核实：解码耗时是否不变，任务 13 第 2 步和旧包对比时顺带看 `decode_ms_avg`〕。
+- 本任务只动 iPad 端：**实施者不跑电脑端的全量测试**（主控可能正在上机量延迟，Windows 上跑全量会抢 CPU、搅乱数字）。验证靠 CI。
 - 都是〔未核实〕、要上机才知道的：4:2:0 双平面的 IOSurface 能不能直接当图层内容、颜色对不对（设计第 14 节第 13 项）；运行时编译着色器在 iOS 12 的 A7 上是否通过；全屏不透明的 Metal 图层会不会少一帧（第 14 项）。任务 13 第 3 步逐条看。
 - 着色器里色度取样右移半个亮度像素（`YCbCr.shaderParams` 的第 4 个数）：H.264 的 4:2:0 色度在水平方向和左边的亮度样本对齐，不移的话彩色文字边缘会偏四分之一个色度像素。
 
@@ -2553,7 +2795,21 @@ diff --git a/ios/Sources/Presenters.swift b/ios/Sources/Presenters.swift
  import QuartzCore
  
  /// 一条上屏的路：拿到解码出来的一帧，让它显示出来。都只在主线程用。
-@@ -20,7 +22,8 @@
+@@ -15,12 +17,22 @@
+ }
+ 
+ enum Presenters {
++    /// 最近一次失败的原因（某条路造不出来、某一帧画不出来）。App 每秒取走，放进统计的 display_error，
++    /// 电脑端日志里就看得到 iPad 上为什么没按请求的方式显示。只在主线程碰。
++    private static var lastError: String?
++    static func fail(_ text: String) { lastError = text }
++    static func takeError() -> String? {
++        defer { lastError = nil }
++        return lastError
++    }
++
+     /// 按显示方式造一条上屏的路；这台设备上造不出来（或这个版本还没有）返回 nil，调用方退回系统视频图层。
+     static func make(_ kind: DisplayKind) -> Presenter? {
          switch kind {
          case .immediate, .layer: return SampleLayerPresenter(timed: false)
          case .timed: return SampleLayerPresenter(timed: true)
@@ -2563,7 +2819,7 @@ diff --git a/ios/Sources/Presenters.swift b/ios/Sources/Presenters.swift
          }
      }
  }
-@@ -73,3 +76,155 @@
+@@ -73,3 +85,180 @@
  
      func layout(bounds: CGRect, videoSize: CGSize) { videoLayer.frame = bounds }
  }
@@ -2574,6 +2830,7 @@ diff --git a/ios/Sources/Presenters.swift b/ios/Sources/Presenters.swift
 +    return AVMakeRect(aspectRatio: videoSize, insideRect: bounds)
 +}
 +
++/// （可选项：上机时排在 Metal 之后，时间不够可以不测。）
 +/// 规格 8.2 候选二：把解码结果背后的那块显存（IOSurface）直接设成普通图层的内容，不经系统的视频图层，也不自己画。
 +/// 转色由系统合成器做，按画面上带的色彩标记来（解码器那边已经按画面配置标好）。
 +/// 〔未核实〕这台设备上 4:2:0 双平面的 IOSurface 能不能直接当图层内容、颜色对不对：上机看截图和回传。
@@ -2589,7 +2846,10 @@ diff --git a/ios/Sources/Presenters.swift b/ios/Sources/Presenters.swift
 +    }
 +
 +    func show(_ image: CVImageBuffer, target: CFTimeInterval) -> Bool {
-+        guard let surface = CVPixelBufferGetIOSurface(image)?.takeUnretainedValue() else { return false }
++        guard let surface = CVPixelBufferGetIOSurface(image)?.takeUnretainedValue() else {
++            Presenters.fail("contents: 画面背后没有 IOSurface")
++            return false
++        }
 +        CATransaction.begin()
 +        CATransaction.setDisableActions(true)   // 换内容不要系统自带的渐变动画
 +        imageLayer.contents = surface
@@ -2614,7 +2874,7 @@ diff --git a/ios/Sources/Presenters.swift b/ios/Sources/Presenters.swift
 +
 +/// 规格 8.2 候选一：自己用 Metal 画。解码结果的两个平面（亮度、色度）零拷贝成两张纹理，
 +/// 片元着色器按 YCbCr 的系数转成 RGB，画满一个可绘制对象后提交。里程碑 7 的图块合成要落在这条路上。
-+/// 这台设备不支持 Metal、或着色器编不过时 init 返回 nil。
++/// 这台设备不支持 Metal、或着色器编不过时 init 返回 nil，原因记进 Presenters.fail（电脑端日志里的 display_error）。
 +final class MetalPresenter: Presenter {
 +    private let metalLayer = CAMetalLayer()
 +    private let queue: MTLCommandQueue
@@ -2645,16 +2905,28 @@ diff --git a/ios/Sources/Presenters.swift b/ios/Sources/Presenters.swift
 +    """
 +
 +    init?() {
-+        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue(),
-+              let library = try? device.makeLibrary(source: MetalPresenter.shader, options: nil) else { return nil }
-+        let desc = MTLRenderPipelineDescriptor()
-+        desc.vertexFunction = library.makeFunction(name: "vtx")
-+        desc.fragmentFunction = library.makeFunction(name: "frag")
-+        desc.colorAttachments[0].pixelFormat = .bgra8Unorm
-+        guard let pipeline = try? device.makeRenderPipelineState(descriptor: desc) else { return nil }
++        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
++            Presenters.fail("metal: 没有可用的 Metal 设备")
++            return nil
++        }
++        let pipeline: MTLRenderPipelineState
++        do {
++            let library = try device.makeLibrary(source: MetalPresenter.shader, options: nil)
++            let desc = MTLRenderPipelineDescriptor()
++            desc.vertexFunction = library.makeFunction(name: "vtx")
++            desc.fragmentFunction = library.makeFunction(name: "frag")
++            desc.colorAttachments[0].pixelFormat = .bgra8Unorm
++            pipeline = try device.makeRenderPipelineState(descriptor: desc)
++        } catch {
++            Presenters.fail("metal: 着色器或渲染管线建不起来：\(error)")
++            return nil
++        }
 +        var cache: CVMetalTextureCache?
-+        guard CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &cache) == kCVReturnSuccess, cache != nil
-+        else { return nil }
++        let made = CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &cache)
++        guard made == kCVReturnSuccess, cache != nil else {
++            Presenters.fail("metal: 纹理缓存建不起来（\(made)）")
++            return nil
++        }
 +        self.queue = queue
 +        self.pipeline = pipeline
 +        self.cache = cache
@@ -2672,16 +2944,25 @@ diff --git a/ios/Sources/Presenters.swift b/ios/Sources/Presenters.swift
 +        let size = CGSize(width: w, height: h)
 +        if metalLayer.drawableSize != size { metalLayer.drawableSize = size }   // 可绘制对象和画面一样大：原生分辨率时一比一
 +        var yRef: CVMetalTexture?, cRef: CVMetalTexture?
-+        CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, image, nil, .r8Unorm, w, h, 0, &yRef)
-+        CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, image, nil, .rg8Unorm,
-+                                                  CVPixelBufferGetWidthOfPlane(image, 1), CVPixelBufferGetHeightOfPlane(image, 1), 1, &cRef)
-+        guard let yr = yRef, let cr = cRef, let yTex = CVMetalTextureGetTexture(yr), let cTex = CVMetalTextureGetTexture(cr),
-+              let drawable = metalLayer.nextDrawable(), let cmd = queue.makeCommandBuffer() else { return false }
++        let sy = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, image, nil, .r8Unorm, w, h, 0, &yRef)
++        let sc = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, image, nil, .rg8Unorm,
++                                                           CVPixelBufferGetWidthOfPlane(image, 1), CVPixelBufferGetHeightOfPlane(image, 1), 1, &cRef)
++        guard let yr = yRef, let cr = cRef, let yTex = CVMetalTextureGetTexture(yr), let cTex = CVMetalTextureGetTexture(cr) else {
++            Presenters.fail("metal: 画面转不成纹理（亮度 \(sy)，色度 \(sc)）")
++            return false
++        }
++        guard let drawable = metalLayer.nextDrawable(), let cmd = queue.makeCommandBuffer() else {
++            Presenters.fail("metal: 拿不到可绘制对象或命令缓冲")
++            return false
++        }
 +        let pass = MTLRenderPassDescriptor()
 +        pass.colorAttachments[0].texture = drawable.texture
 +        pass.colorAttachments[0].loadAction = .dontCare
 +        pass.colorAttachments[0].storeAction = .store
-+        guard let enc = cmd.makeRenderCommandEncoder(descriptor: pass) else { return false }
++        guard let enc = cmd.makeRenderCommandEncoder(descriptor: pass) else {
++            Presenters.fail("metal: 建不了渲染编码器")
++            return false
++        }
 +        // 范围看解码输出的像素格式，矩阵看画面上的标记（画面配置说 BT.709 时解码器那边已经标上；没标按 BT.601）
 +        let full = CVPixelBufferGetPixelFormatType(image) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
 +        let matrix = CVBufferGetAttachment(image, kCVImageBufferYCbCrMatrixKey, nil)?.takeUnretainedValue()
@@ -2721,181 +3002,81 @@ diff --git a/ios/Sources/Presenters.swift b/ios/Sources/Presenters.swift
 +}
 ```
 
+```diff
+diff --git a/ios/Sources/VideoDecoder.swift b/ios/Sources/VideoDecoder.swift
+--- a/ios/Sources/VideoDecoder.swift
++++ b/ios/Sources/VideoDecoder.swift
+@@ -110,8 +110,10 @@
+         }
+         if st == noErr, let f = fmt {
+             let pixelFormat = full ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
++            // Metal 兼容：自己画的那条显示路径要把这块画面零拷贝成纹理，不声明的话建纹理可能失败
+             let attrs: [CFString: Any] = [kCVPixelBufferPixelFormatTypeKey: pixelFormat,
+-                                          kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any]]
++                                          kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any],
++                                          kCVPixelBufferMetalCompatibilityKey: true]
+             var s: VTDecompressionSession?
+             st = VTDecompressionSessionCreate(allocator: kCFAllocatorDefault, formatDescription: f, decoderSpecification: nil,
+                                               imageBufferAttributes: attrs as CFDictionary, outputCallback: nil, decompressionSessionOut: &s)
+```
+
+```diff
+diff --git a/ios/Sources/App.swift b/ios/Sources/App.swift
+--- a/ios/Sources/App.swift
++++ b/ios/Sources/App.swift
+@@ -277,6 +277,7 @@
+         fields["queue_avg"] = (q.queueAvg * 100).rounded() / 100         // 这一秒各周期取帧前排着几帧，平均
+         fields["display"] = display.label                                // 实际生效的显示方式和排队深度，如 "layer/2"
+         fields["pong_us_max"] = server.takePongUsMax()                   // 这一秒发一条心跳应答最长花了多久（微秒）
++        if let e = Presenters.takeError() { fields["display_error"] = e } // 请求的显示方式造不出来或画不出来：原因让电脑端看到
+         fields["last_error"] = s.lastError
+         fields["thermal"] = ProcessInfo.processInfo.thermalState.rawValue  // 0 正常、1 偏热、2 严重、3 危急
+         if !s.vtMatrix.isEmpty { fields["vt_matrix"] = s.vtMatrix }      // 解码器自己标的色彩矩阵，核对颜色用
+```
+
 - [ ] **Step 2: 提交并推送，等 CI**
 
-Run: `git add ios/Sources/Presenters.swift`
-Run: `git commit -m "iPad: two more display paths, IOSurface as layer contents and a Metal NV12 renderer" -m "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"`
+Run: `git add ios/Sources/Presenters.swift ios/Sources/VideoDecoder.swift ios/Sources/App.swift`
+Run: `git commit -m "iPad: Metal NV12 renderer and IOSurface-as-contents display paths; display failures reported in stats" -m "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"`
 Run: `git push origin m3-latency`
 Run: `gh run list --branch m3-latency --limit 3`，再 `gh run watch <id>`
 Expected: 两个 job 通过。记下这次的提交号：任务 13 装的就是这个包。
 
 ---
 
-### Task 9: 【主控】`vpp` 路径上机：出帧、dts 警告、颜色关卡、延迟；判它能不能做默认
+### Task 9: 【主控】dts 警告查清；FLV 上机：每帧真的不再等下一帧
 
-不派给实施者。只依赖任务 2～5（电脑端），可以在实施者做任务 6～8（iPad 端）时并行做；这期间 iPad 上还是 9278c63，够用（本任务不涉及显示方式）。要停日常副屏，每步做之前确认使用者不在用。结果写进 `docs/notes/step2-m3-experiments.md` 第 2 节。
-
-**Files:**
-- Modify: `docs/notes/step2-m3-experiments.md`（第 2 节）
-- Create（不进仓库，备用）: `.superpowers/m3/vppcolor.py`
-
-**Interfaces:**
-- Consumes: 任务 2 的 `--capture vpp`、任务 1 的 `ab.py`、`.superpowers/m3/flvprobe.py`、`.superpowers/ipad_shot.py`、`.superpowers/shot_colors.py`。
-- Produces: 给任务 16 的结论：`截屏路径 = vpp 或 cpu709`；`vpp 的滤镜尾部 = …`；`dts 警告的原因和处理 = …`。
-
-- [ ] **Step 1: 带显式色彩选项的写法能不能跑、每秒出几张**
-
-`flvprobe.py` 末尾的调用换成下面四行（`D`、`P`、`B` 是它里面已有的三个变量）。native 跑完再跑一遍 smooth：先用 `python -m usbscreen run --mode smooth --ffmpeg ..\bin\ffmpeg.exe` 起一下再停（它会把虚拟屏切到 1600×1200、缩放 150%），测完用 `--mode native` 同样起一下切回来：
-
-```python
-T = video.CAPTURES["vpp"].tail
-run("annexb", P, "静止 vpp（显式色彩）", B + "," + T, D)
-edge(True)
-run("annexb", P, "放视频 vpp（显式色彩）", B + "," + T, D)
-edge(False)
-```
-
-Expected: 两行都是约 900 帧（15 秒 × 60），「14～20ms 的间隔」静止时八成以上。native、smooth 各跑一遍，四个数都记下。
-- 起不来（0 帧）：把 `T` 换成 `"vpp_amf=format=nv12"`（主控已跑通的写法）再跑，记下显式写法的报错；后面几步凡是 `--capture vpp` 的地方，先用一个三行的临时脚本把条目换掉再启动（照里程碑 2 `.superpowers/m2/run_bgra.py` 的写法：`video.CAPTURES["vpp"] = video.CAPTURES["vpp"]._replace(tail="vpp_amf=format=nv12")`，然后 `m.main([...])`），任务 16 再把这一行改进代码。
-- 放视频时每秒帧数最少的那一秒低于 58：记下，第 6 步按判定表走。
-
-- [ ] **Step 2: dts 警告是什么、要不要管**
-
-虚拟屏先全屏开着测试图（`python -m usbscreen measure chart --mode native`，另开一个窗口跑），再录 10 秒到文件，日志级别放到 warning：
-
-Run: `..\bin\ffmpeg.exe -hide_banner -loglevel warning -fflags nobuffer -init_hw_device d3d11va=dx -filter_hw_device dx -f lavfi -i "ddagrab=output_idx=1:framerate=60:draw_mouse=0,<第 1 步定下的滤镜尾部>" -fps_mode passthrough -c:v h264_amf -usage ultralowlatency -rc cbr -b:v 25M -bf 0 -g 1000000 -t 10 -flvflags no_duration_filesize -f flv ..\.superpowers\m3\dts.flv 2> ..\.superpowers\m3\dts.log`
-Run: `..\bin\ffprobe.exe -v error -select_streams v:0 -show_entries packet=dts_time -of csv=p=0 ..\.superpowers\m3\dts.flv > ..\.superpowers\m3\dts.txt`
-
-看三样，都记下：`dts.log` 里警告的原文和条数；`dts.txt` 里相邻两个时间戳相等的有几对、倒退的有几对、间隔的中位；同样的命令把 `-loglevel` 换成 `error` 再跑 5 秒，看警告还出不出（`VideoSource` 只留 `error` 级的末 50 行，出的话会把真正的报错挤掉）。看完删掉 `dts.flv`。
-
-| 看到的 | 处理 |
-|---|---|
-| 只在 warning 级出现，码流正常（帧数对、任务 10 的 FLV 能拆） | 本程序不用时间戳，不处理；把原因（相等 / 倒退各多少）写进记录 |
-| error 级也刷屏，或 FLV 输出因此中断 | 在滤镜尾部后面加 `,settb=1/1000000,setpts=RTCTIME-RTCSTART`（让时间戳按墙上时钟严格递增〔未核实〕）重做本步和第 1 步；仍不行就**停下汇报** |
-| 时间戳成片相等（比如每两帧一样） | 说明有重复帧混在里面：回到第 1 步核对「每秒真实新画面」是不是被它虚增了，结论写进记录 |
-
-- [ ] **Step 3: 颜色关卡第一、二项（不上 iPad）：标记读不读得到、转出来是不是 BT.709 有限范围**
-
-Run: `python -m usbscreen offline --paths --capture vpp --size 2048x1536 --fps 30 --ffmpeg ..\bin\ffmpeg.exe --out ..\.superpowers\m3\paths`
-Run: `..\bin\ffprobe.exe -v error -select_streams v:0 -show_entries stream=profile,level,color_range,color_space,color_transfer,color_primaries -of default=nw=1 ..\.superpowers\m3\paths\path-vpp.h264`
-Expected: 第一条打印 `vpp | 能用 | bt709 有限范围（偏差 ≤ 3，次优 ≥ 偏差 + 3） | 线对对比度 1.0/1.0/1.0 上下 | …`；第二条读到 `color_range=tv`、`color_space=bt709`、`color_transfer=bt709`、`color_primaries=bt709`。
-
-`vpp | 不能用：…`（测试图是内存里的帧，要先 `hwupload` 才能进 `vpp_amf`，这一步在这个 ffmpeg 上可能不通，和主控试过的 `hwdownload,…,hwupload,vpp_amf` 是同一类失败）时换实截的办法：把下面的脚本存成 `.superpowers/m3/vppcolor.py`，停掉日常副屏后跑 `python ..\.superpowers\m3\vppcolor.py vpp`。它在虚拟屏上全屏放测试图、用这条路径实截 3 秒、读最后一帧的色条、读码流标记，然后删掉码流（没实跑过，第一次跑先看它有没有报错）。
-
-```python
-"""vpp 路径转出来的颜色（主控工具，不进仓库；只在 offline --paths 走不通时用）。Windows，pc 目录运行，先停日常副屏：
-
-    python ..\\.superpowers\\m3\\vppcolor.py [截屏路径名，默认 vpp]
-
-做法：虚拟屏全屏显示测试图 → 用这条路径实截 3 秒存成码流 → 关掉测试图 → 取最后一帧（不做范围换算）读 8 条色条，
-判是哪种矩阵和范围 → ffprobe 读码流里的色彩标记 → 删掉码流和取出的帧。屏幕上只有测试图，没有别的内容。
-"""
-import os
-import subprocess
-import sys
-import time
-
-sys.path.insert(0, ".")
-from usbscreen import measure_ui, offline, quality, video  # noqa: E402
-
-FF, FP = r"..\bin\ffmpeg.exe", r"..\bin\ffprobe.exe"
-OUT = r"..\.superpowers\m3"
-name = sys.argv[1] if len(sys.argv) > 1 else "vpp"
-mode = video.MODES["native"]
-w, h = mode.width, mode.height
-enc, raw = os.path.join(OUT, "vppcolor.h264"), os.path.join(OUT, "vppcolor.yuv")
-chart = subprocess.Popen([sys.executable, "-m", "usbscreen", "measure", "chart", "--mode", "native"],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-try:
-    time.sleep(4)
-    cmd = video.ffmpeg_cmd(FF, video.find_output(FF, w, h), fps=10, capture=name)
-    cmd = cmd[:-1] + ["-t", "3", "-y", enc]
-    r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
-finally:
-    chart.kill()
-if r.returncode:
-    raise SystemExit("实截失败：" + r.stderr[-400:])
-try:
-    subprocess.run([FF, "-hide_banner", "-loglevel", "error", "-y", "-i", enc, "-f", "rawvideo", "-pix_fmt", "yuv420p", raw],
-                   check=True)
-    size = w * h * 3 // 2
-    with open(raw, "rb") as f:
-        f.seek(-size, os.SEEK_END)
-        yuv = f.read(size)
-    ranked = quality.classify_bars(offline.bar_samples(yuv, w, h), measure_ui.BARS)
-    for err, matrix, full in ranked[:2]:
-        print(f"{matrix} {'全' if full else '有限'}范围：色条最大偏差 {err}")
-    print("线对对比度和图案 PSNR：", offline.chart_metrics(yuv[:w * h], w, h, ranked[0][1], ranked[0][2]))
-    tags = subprocess.run([FP, "-v", "error", "-select_streams", "v:0", "-show_entries",
-                           "stream=profile,level,color_range,color_space,color_transfer,color_primaries",
-                           "-of", "default=nw=1", enc], capture_output=True, text=True).stdout
-    print(tags)
-finally:
-    for path in (enc, raw):
-        if os.path.exists(path):
-            os.remove(path)
-```
-
-判定：
-
-| 结果 | 结论 |
-|---|---|
-| 色条最接近 bt709 有限、偏差 ≤ 3、次优偏差至少大 3；标记四项都对 | 第一、二项通过 |
-| 最接近的是 bt601 或全范围 | 把滤镜尾部里的 `:color_profile=bt709:out_color_range=studio` 去掉（或反过来加上）再测一次；两种写法都不是 bt709 有限 → `vpp` 不能做默认（协议和 iPad 只认 BT.709 有限），第 6 步按「颜色不过」走 |
-| 标记读不到或不对 | `h264_metadata` 对这条路径出的码流不起作用：**停下汇报** |
-
-- [ ] **Step 4: 颜色关卡第三项（上 iPad）：回传和截图**
-
-Run: `python -m usbscreen measure fidelity --mode native --capture vpp --ffmpeg ..\bin\ffmpeg.exe`
-Expected: `色条：最接近 bt709 有限范围，最大偏差 ≤ 3`；`一致：正文最佳、色条、配置 都是 bt709 有限`；停下后 0.5 s 正文亮度 PSNR ≥ 40 dB（里程碑 2 的 cpu709 是 59～61 dB，低于 55 要记一笔）；线对对比度三项 ≥ 0.98。
-
-再起一个用 `vpp` 的副屏（`python -m usbscreen run --mode native --capture vpp --ffmpeg ..\bin\ffmpeg.exe`），截图量色条和灰阶：
-
-Run: `python ..\.superpowers\ipad_shot.py ..\.superpowers\shots\m3-vpp.png --mode native`
-Run: `python ..\.superpowers\shot_colors.py ..\.superpowers\shots\m3-vpp.png 2048 1536`
-Expected: 色条每通道与纯色差 ≤ 8，灰阶每级与 32、64、…、224 差 ≤ 6（里程碑 2 的线；当时实测差 ≤ 3 和 ≤ 1）。
-
-三项都过 = **颜色关卡通过**。
-
-- [ ] **Step 5: 延迟、节奏、占用，和「改动前」并排**
-
-Run: `python ..\.superpowers\m3\ab.py vpp-native --latency 200 --still 60 --video 90 --no-restore -- --mode native --capture vpp`
-Run: `python ..\.superpowers\m3\ab.py cpu709-native --latency 200 --still 60 --video 90 --no-restore -- --mode native --capture cpu709`
-Run: 上面两条各再跑一遍（标签加 `-2`）
-Run: `python ..\.superpowers\m3\ab.py vpp-smooth --latency 200 --still 60 --video 90 --no-restore -- --mode smooth --capture vpp`
-Run: `python ..\.superpowers\m3\ab.py cpu709-smooth --latency 200 --still 60 --video 90 -- --mode smooth --capture cpu709`
-占用：`vpp-native` 那一轮放视频时，用里程碑 2 的采样脚本（`.superpowers/cpu-sample.ps1`）记 ffmpeg 和 python 各占几核。
-
-- [ ] **Step 6: 判定并写记录**
-
-| 条件（native 和 smooth 各判各的） | 结论 |
-|---|---|
-| 颜色关卡通过；放视频段电脑每秒帧数最少 ≥ 58；翻转→显示中位两遍都不高于同轮 cpu709 的两遍 | `vpp` 可以做默认 |
-| 颜色不过 | 保持 `cpu709`；`vpp` 留在表里不做默认，条目的 `color` / `tag` 改成 `(0, 0)` / `None`（任务 16） |
-| 帧数不够或延迟反而高 | 保持 `cpu709`，数字写进记录；`vpp` 留作可选 |
-| 两种模式结论不一样 | **停下汇报**（`CAPTURE` 现在是两种模式共用的一个值，要分开得改代码） |
-
-实验记录第 2 节写：四个出帧数、dts 的三样、颜色三项的原始输出、六轮 `ab.py` 的行、CPU、结论。
-
-Run: `git add docs/notes/step2-m3-experiments.md`
-Run: `git commit -m "M3 experiments: vpp capture path, frame counts, dts warning, colour gate, latency" -m "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"`
-
----
-
-### Task 10: 【主控】FLV 上机：每帧真的不再等下一帧；延迟前后对比
-
-不派给实施者。依赖任务 3；截屏路径用任务 9 定下的那条（下面写作 `<路径>`）。结果写进实验记录第 3 节。
+不派给实施者。依赖任务 2、3 和任务 2.1 的颜色结论；截屏路径用 `vpp`（任务 2.0 或 2.1 判它不能用时换成 `cpu709`，下面写作 `<路径>`）。可以在实施者做任务 6～8（iPad 端）时并行做，iPad 上还是 9278c63，够用。要停日常副屏。结果写进实验记录第 3 节。
 
 **Files:**
 - Modify: `docs/notes/step2-m3-experiments.md`（第 3 节）
 - Create（不进仓库）: `.superpowers/m3/flvcheck.py`
 
 **Interfaces:**
-- Produces: 给任务 16 的结论：`封装 = flv 或 h264`。
+- Produces: `dts 警告的原因和处理 = …`；`FLV 逐帧即到 = 是 / 否`；`留存码流和回放不受影响 = 是 / 否`。封装做不做默认在任务 10 和延迟数字一起判。
 
-- [ ] **Step 1: 直接量到达时刻**
+- [ ] **Step 1: dts 警告是什么、要不要管（两种封装都录）**
 
-把下面的脚本存成 `.superpowers/m3/flvcheck.py`，停掉日常副屏后跑 `python ..\.superpowers\m3\flvcheck.py <路径>`。
+已知（主控 12-04 晚实测）：`vpp` 路径输出到 null 时警告是 warning 级，原文形如 `205 >= 205`，偶发——是相邻两帧时间戳相等，不是倒退。这一步补上真正要用的两种封装。
+
+虚拟屏先全屏开着测试图（另开一个窗口跑 `python -m usbscreen measure chart --mode native`），截屏序号现查，不写死：
+
+Run: `python -c "from usbscreen import video; print(video.find_output(r'..\bin\ffmpeg.exe', 2048, 1536))"`（下面写作 `<序号>`）
+Run: `..\bin\ffmpeg.exe -hide_banner -loglevel warning -fflags nobuffer -init_hw_device d3d11va=dx -filter_hw_device dx -f lavfi -i "ddagrab=output_idx=<序号>:framerate=60:draw_mouse=0,vpp_amf=format=nv12:color_profile=bt709:out_color_range=studio" -fps_mode passthrough -c:v h264_amf -usage ultralowlatency -rc cbr -b:v 25M -bf 0 -g 1000000 -t 10 -flvflags no_duration_filesize -f flv ..\.superpowers\m3\dts.flv 2> ..\.superpowers\m3\dts-flv.log`
+Run: 同一条命令，把 `-flvflags no_duration_filesize -f flv ..\.superpowers\m3\dts.flv` 换成 `-bsf:v dump_extra -f h264 ..\.superpowers\m3\dts.h264`，日志存 `dts-h264.log`
+Run: `..\bin\ffprobe.exe -v error -select_streams v:0 -show_entries packet=dts_time -of csv=p=0 ..\.superpowers\m3\dts.flv > ..\.superpowers\m3\dts.txt`
+
+看四样，都记下：两份日志里警告的原文和条数；两个文件的帧数（`ffprobe -count_packets`，应当都约 600）；`dts.txt` 里相邻两个时间戳相等的有几对、倒退的有几对、间隔的中位；两条命令把 `-loglevel` 换成 `error` 各再跑 5 秒，看警告还出不出（`VideoSource` 只留 `error` 级的末 50 行，出的话会把真正的报错挤掉）。看完删掉 `dts.flv`、`dts.h264`。
+
+| 看到的 | 处理 |
+|---|---|
+| 两种封装都只在 warning 级出现，帧数对 | 本程序不用时间戳，不处理；把原因（相等 / 倒退各多少对）写进记录 |
+| error 级也刷屏，或 FLV 输出因此中断、丢帧 | 依次试两个办法，每个都重做本步：① 输出选项里加 `-enc_time_base 1:1000000`（让编码器用微秒时间基，两帧不再挤进同一格〔未核实〕）；② 滤镜尾部后面加 `,settb=1/1000000,setpts=RTCTIME-RTCSTART`（时间戳按墙上时钟严格递增〔未核实〕）。哪个管用记下来，任务 16 落进 `vpp` 条目；都不管用就**停下汇报** |
+| 时间戳成片相等（比如每两帧一样） | 有重复帧混在里面：回任务 2.0 核对「每秒真实新画面」是不是被它虚增了，结论写进记录 |
+
+- [ ] **Step 2: 直接量到达时刻**
+
+把下面的脚本存成 `.superpowers/m3/flvcheck.py`，停掉日常副屏后跑 `python ..\.superpowers\m3\flvcheck.py <路径>`（它自己用 `find_output` 找截屏序号）。
 
 ```python
 """两种封装下每帧到达本程序的时刻（主控工具，不进仓库）。Windows，pc 目录运行，先停日常副屏：
@@ -2940,93 +3121,102 @@ Expected: 两种封装都是 20 帧、间隔中位约 200 ms；最后一行「FL
 - FLV 一帧都没有或报「不是预期的 FLV」：把 `stderr_tail` 记下，**停下汇报**（退路在规格 6.2：别的带长度的封装）。
 - 早出来的量明显小于一个帧间隔：ffmpeg 没有逐帧写出，记下，FLV 不做默认。
 
-- [ ] **Step 2: 带内延迟前后对比**
-
-Run: `python ..\.superpowers\m3\ab.py flv --latency 200 --still 60 --video 90 --no-restore -- --mode native --capture <路径> --container flv`
-Run: `python ..\.superpowers\m3\ab.py h264 --latency 200 --still 60 --video 90 --no-restore -- --mode native --capture <路径> --container h264`
-Run: 两条各再跑一遍（标签加 `-2`，最后一条去掉 `--no-restore`）
-Expected: 「翻转→编码输出」中位 FLV 比裸码流低，量级是一个真实帧间隔（`vpp` 下约 16 ms；`cpu709` 下帧是成对的，降得少）；解码错误、重新对齐、要完整帧都是 0。
-
 - [ ] **Step 3: 留存的码流和回放不受影响**
 
-Run: `python -m usbscreen run --mode native --capture <路径> --container flv --record --dump-dir ..\.superpowers\m3\dumps --ffmpeg ..\bin\ffmpeg.exe`，虚拟屏上先放好测试图（`measure chart`），跑 20 秒后 Ctrl+C
+虚拟屏上先放好测试图（`measure chart`，另开窗口），再用对比工具定时跑 20 秒并留存码流（不用手按 Ctrl+C）：
+
+Run: `python ..\.superpowers\m3\ab.py rec --latency 0 --still 20 --video 0 --no-restore -- --mode native --capture <路径> --container flv --record`
 Run: `..\bin\ffprobe.exe -v error -count_frames -select_streams v:0 -show_entries stream=profile,color_range,color_space,nb_read_frames -of default=nw=1 ..\.superpowers\m3\dumps\epoch-current.h264`
 Run: `python -m usbscreen measure replay --file ..\.superpowers\m3\dumps\epoch-current.h264 --size 2048x1536 --fps 60 --minutes 0.5`
-Expected: ffprobe 读到 `color_range=tv`、`color_space=bt709`，帧数约 1200；回放 30 秒解码帧率中位 60、解码错误 0。同一会话的 `iPad {…}` 行里 `vt_matrix` 仍是 `ITU_R_709_2`。看完删掉 `dumps` 目录。
+Expected: ffprobe 读到 `color_range=tv`、`color_space=bt709`，帧数约 1900（32 秒）；回放 30 秒解码帧率中位 60、解码错误 0。`ab-rec-*.log` 的 `iPad {…}` 行里 `vt_matrix` 仍是 `ITU_R_709_2`。看完删掉 `dumps` 目录，关掉测试图。
 
-- [ ] **Step 4: 判定并写记录**
-
-三步都符合预期 → `封装 = flv`。任何一步不符合 → `封装 = h264`，把差在哪写进记录。
+- [ ] **Step 4: 写记录并提交**
 
 Run: `git add docs/notes/step2-m3-experiments.md`
-Run: `git commit -m "M3 experiments: FLV container hands each frame over one frame interval earlier" -m "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"`
+Run: `git commit -m "M3 experiments: dts warning with both containers; FLV hands each frame over one frame interval earlier" -m "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"`
 
 ---
 
-### Task 11: 【主控】补帧：不补帧时静止画面出不出帧、间隔抖成什么样
+### Task 10: 【主控】截屏路径和封装一起比：延迟、节奏、占用；判谁做默认
 
-不派给实施者。不连 iPad，用 `flvprobe.py`。结果写进实验记录第 4 节。
+不派给实施者。依赖任务 9。一组交替对比，约 50 分钟。结果写进实验记录第 5 节（5.1）。
 
 **Files:**
-- Modify: `docs/notes/step2-m3-experiments.md`（第 4 节）
+- Modify: `docs/notes/step2-m3-experiments.md`（第 5.1 节）
 
 **Interfaces:**
-- Produces: 两个结论：`dup_frames 保持 1`（或理由充分的别的值）；`帧间隔的分布`（任务 13 选显示方式、判断要不要派任务 15 的依据）。
+- Produces: 给任务 16 的结论：`截屏路径 = vpp 或 cpu709`；`封装 = flv 或 h264`。后面任务把这两项合写作 `<定下的>`。
 
-- [ ] **Step 1: 四种组合各数 15 秒**
+- [ ] **Step 1: 三种组合交替各两遍**
 
-`flvprobe.py` 末尾换成（`T` 是任务 9 定下的滤镜尾部，`B0` 是关掉 ddagrab 补帧的截屏源）：
+每行一轮：`python ..\.superpowers\m3\ab.py <标签> --latency 200 --still 60 --video 90 --no-restore -- --mode native <参数>`。按表走一圈再走第二圈（标签后缀 `-1`、`-2`），不要同一种连跑两遍：
 
-```python
-B0 = B.replace("draw_mouse=0", "draw_mouse=0:dup_frames=0")
-run("annexb", P, "静止 补帧开", B + "," + T, D)
-run("annexb", P, "静止 补帧关", B0 + "," + T, D)
-edge(True)
-run("annexb", P, "放视频 补帧开", B + "," + T, D)
-run("annexb", P, "放视频 补帧关", B0 + "," + T, D)
-edge(False)
-```
-
-Expected（要核的假设）：「静止 补帧开」约 900 帧，间隔集中在 16.7 ms；「静止 补帧关」只有几帧（画面不变就不出帧）；放视频时两者接近（画面一直在变）。
-
-- [ ] **Step 2: 结论**
-
-| 看到的 | 结论 |
+| 标签 | 参数 |
 |---|---|
-| 和预期一致 | `dup_frames` 保持默认的 1。关掉的话静止时没有帧：iPad 连续 2 秒没有帧解出来会要完整帧（`VideoDecoder.checkStall`），等于静止时每 2 秒重启一次编码器；规格 6.5 也要求保留（靠后续帧把静止画面补清楚）。不改代码 |
-| 「静止 补帧开」明显不到 60 张 | ddagrab 自己没按 60 出：记下数字，**停下汇报**（任务 13 的「恰好一帧」上不去就是这里的原因） |
-| 放视频时「补帧关」的间隔明显比「补帧开」匀 | 记下两者的 p10 / p50 / p90 和「< 5 ms」占比；补帧开着时 ddagrab 的定时器和桌面刷新在打架。不在本任务里改，带进任务 13 第 5 步的选法 |
+| `c7-h264` | `--capture cpu709 --container h264`（现在的默认，对照） |
+| `vpp-h264` | `--capture vpp --container h264` |
+| `vpp-flv` | `--capture vpp --container flv` |
 
-把四行原样贴进实验记录第 4 节，写明结论。
+再补三轮各一遍：
+
+| 标签 | 参数 | 看什么 |
+|---|---|---|
+| `c7-flv` | `--mode native --capture cpu709 --container flv`，`--latency 0 --still 30 --video 30` | 只看 `fps_min` 和电脑每秒帧数：应当仍是 60 上下。FLV 下 ffmpeg 默认不补帧，任务 3 给没指定帧同步的路径显式写了 `-fps_mode cfr`，这里核它在 `h264_amf` 上起作用；掉到 30 多就是没起作用，**停下汇报** |
+| `smooth-vpp-flv` | `--mode smooth --capture vpp --container flv` | smooth 模式同样评估 |
+| `smooth-c7-h264` | `--mode smooth --capture cpu709 --container h264`（去掉 `--no-restore`，跑完恢复日常副屏） | smooth 的对照 |
+
+占用：`vpp-flv-1` 放视频时，用里程碑 2 的采样脚本（`.superpowers/cpu-sample.ps1`）记 ffmpeg 和 python 各占几核。
+
+- [ ] **Step 2: 判定并写记录**
+
+截屏路径（native 用三种组合里前两行比；smooth 用补的两轮比，只有一遍，差距要超过任务 1 量到的噪声底才算）：
+
+| 条件 | 结论 |
+|---|---|
+| 任务 2.1 颜色关卡通过；放视频段电脑每秒帧数最少 ≥ 58；翻转→显示中位两遍都不高于 `c7-h264` 的两遍 | `vpp` 可以做默认 |
+| 颜色不过 | 保持 `cpu709`；`vpp` 留在表里不做默认，条目的 `color` / `tag` 改成 `(0, 0)` / `None`（任务 16） |
+| 帧数不够或延迟反而高 | 保持 `cpu709`，数字写进记录；`vpp` 留作可选 |
+| native 和 smooth 结论不一样 | **停下汇报**（`CAPTURE` 现在是两种模式共用的一个值，要分开得改代码） |
+
+封装（`vpp-flv` 对 `vpp-h264`）：
+
+| 条件 | 结论 |
+|---|---|
+| 任务 9 第 2、3 步都符合预期；「翻转→编码输出」中位两遍都更低（预期低约一个帧间隔，16 ms 上下）；解码错误、重新对齐、要完整帧都是 0 | `封装 = flv` |
+| 其余 | `封装 = h264`，差在哪写进记录 |
 
 Run: `git add docs/notes/step2-m3-experiments.md`
-Run: `git commit -m "M3 experiments: frame duplication off leaves a still screen with no frames; keep dup_frames" -m "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"`
+Run: `git commit -m "M3 experiments: capture path and container compared in alternation" -m "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"`
 
 ---
 
-### Task 12: 【主控】编码器参数和解释器切换间隔，逐项对比
+### Task 11: （已并入任务 2.0）
 
-不派给实施者。依赖任务 4（`--switch-ms`、往返两程）。截屏路径和封装用任务 9、10 定下的（下面写作 `<定下的>`，即 `--capture … --container …`）。结果写进实验记录第 5 节。
+补帧的实验和 `vpp` 的出帧数是同一次 `flvprobe` 跑出来的，合在任务 2.0 里做，结论写在实验记录第 4 节。这里不再有步骤，编号留着，免得后面的任务号都跟着变。
+
+---
+
+### Task 12: 【主控】编码器参数和解释器切换间隔
+
+不派给实施者。依赖任务 4（`--switch-ms`、往返两程）和任务 10 的 `<定下的>`（即 `--capture … --container …`）。结果写进实验记录第 5.2 节。
 
 **Files:**
-- Modify: `docs/notes/step2-m3-experiments.md`（第 5 节）
+- Modify: `docs/notes/step2-m3-experiments.md`（第 5.2 节）
 
 **Interfaces:**
-- Produces: 给任务 16 的结论：`ENC_ARGS 末尾加不加 -async_depth 1 / -latency 1`；`SWITCH_MS = None 或 1`。
+- Produces: 给任务 16 的结论：`ENC_ARGS 末尾加不加 -async_depth 1 -latency 1`；`SWITCH_MS = None 或 1`。
 
-- [ ] **Step 1: 逐项跑，对照和候选交替各两遍**
+- [ ] **Step 1: 三种各两遍，交替跑**
 
 默认编码参数是 `-usage ultralowlatency -profile:v high -rc cbr -b:v 25M -maxrate 30M -frame_skipping 0 -filler_data 0`（下面写作 `<默认>`）。每一行是一轮 `python ..\.superpowers\m3\ab.py <标签> --latency 200 --still 60 --video 90 --no-restore -- --mode native <定下的> …`，最后一轮去掉 `--no-restore`：
 
 | 标签 | 多带的参数 |
 |---|---|
 | `enc-base-1`、`enc-base-2` | 无 |
-| `enc-ad1-1`、`enc-ad1-2` | `--enc-args "<默认> -async_depth 1"` |
-| `enc-lat-1`、`enc-lat-2` | `--enc-args "<默认> -latency 1"` |
-| `enc-both-1`、`enc-both-2` | `--enc-args "<默认> -async_depth 1 -latency 1"` |
+| `enc-low-1`、`enc-low-2` | `--enc-args "<默认> -async_depth 1 -latency 1"`（两项合在一起测；有收益再决定要不要拆开看是谁的功劳） |
 | `sw1-1`、`sw1-2` | `--switch-ms 1` |
 
-顺序按 base、ad1、lat、both、sw1 走一圈，再走第二圈（不要同一项连跑两遍：隔开才看得出是参数的作用还是那几分钟机器状态不同）。
+顺序按 base、low、sw1 走一圈，再走第二圈。
 
 - [ ] **Step 2: 判定（每个候选单独判）**
 
@@ -3037,100 +3227,120 @@ Run: `git commit -m "M3 experiments: frame duplication off leaves a still screen
 3. 放视频段电脑每秒帧数最少 ≥ 58，恰好一帧不比对照低 0.01 以上。
 4. 解码错误、重新对齐、要完整帧都是 0。
 
-`--switch-ms 1` 另看两项：钩子回调自身耗时 99%（`hook_cb_us_p99`）不升、仍 ≤ 2000 µs；心跳往返 99% 和下行 99% 有没有降（给任务 13 第 6 步用）。它留下的条件是：上面第 3、4 条满足，且「心跳往返 99% 明显降」或「翻转→显示中位满足第 1 条」至少一个成立。
+`--switch-ms 1` 另看一项：钩子回调自身耗时 99%（`hook_cb_us_p99`）不升、仍 ≤ 2000 µs。它对心跳有没有用不在这里判（每秒一条心跳，样本太少），留给任务 13 第 6 步用密集心跳量。在这里它留下的条件是上面第 1～4 条；不满足第 1 条但满足 3、4 条和钩子那一项时记「对延迟无收益、无害」，任务 13 第 6 步可能还要用它。
 
-不满足的一律不留，记「无收益」和数字。`-async_depth 1` 里程碑 2 试过一次（恰好一帧 0.57，当时帧还是成对的，也没量延迟），这次的数单独写一句对照。
+不满足的不留，记「无收益」和数字。`-async_depth 1` 里程碑 2 试过一次（恰好一帧 0.57，当时帧还是成对的，也没量延迟），这次的数单独写一句对照。
 
 Run: `git add docs/notes/step2-m3-experiments.md`
-Run: `git commit -m "M3 experiments: encoder options and interpreter switch interval, A/B with repeats" -m "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"`
+Run: `git commit -m "M3 experiments: encoder low-latency options and interpreter switch interval, A/B with repeats" -m "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"`
 
 ---
 
-### Task 13: 【主控】装新包；显示方式逐个上机比；查心跳往返为什么变慢
+### Task 13: 【主控】装新包；显示方式上机比；查心跳往返为什么变慢
 
-不派给实施者。依赖任务 5～8 的包和任务 9～12 的结论。全程自动跑，约 90 分钟，期间使用者不能用副屏。结果写进实验记录第 6、7 节。
+不派给实施者。依赖任务 5～8 的包和任务 10、12 的结论。装包可能要使用者在 iPad 上点一下信任：**从这一任务起允许等到使用者在场再做**，前面的任务不受影响。装好之后全程自动跑，约 60 分钟，期间使用者不能用副屏。结果写进实验记录第 6、7 节。
 
 **Files:**
 - Modify: `docs/notes/step2-m3-experiments.md`（第 6、7 节）
 
 **Interfaces:**
-- Consumes: 任务 8 的 IPA；`ab.py`；`<定下的>` = 任务 9、10、12 定下的 `--capture … --container …`（加上留下来的编码参数和 `--switch-ms`）。
+- Consumes: 任务 8 的 IPA；`ab.py`；`<定下的>` = 任务 10、12 定下的 `--capture … --container …`（加上留下来的编码参数）。
 - Produces: 给任务 16 的结论：`DisplayOptions.standard = (哪种, 排几帧)`；心跳的判定结果（走任务 14、任务 16 的 `SWITCH_MS`，或不改）；要不要派任务 15。
 
 - [ ] **Step 1: 装包，确认是新包**
 
-从任务 8 那次 CI 的产物下载 `USBSecondScreen-ipa`，照里程碑 2 的办法装上（需要在 iPad 上点信任时请使用者点一下）。起一次日常副屏，看握手日志里 `'build': '<任务 8 的提交号>'`。
+从任务 8 那次 CI 的产物下载 `USBSecondScreen-ipa`，解出的 IPA 放到 `.superpowers\ipa\USBSecondScreen.ipa`。设备号运行时取，不写死：
+
+Run: `pymobiledevice3 usbmux list`（取里面的设备标识，下面写作 `<设备号>`）
+Run: `plumesign.exe sign -p .superpowers\ipa\USBSecondScreen.ipa --apple-id --register-and-install --udid <设备号>`
+装完第一次打开可能要使用者在 iPad 的「设置 → 通用 → 设备管理」里点信任；点不了就等他在场。
+起一次日常副屏，看握手日志里 `'build': '<任务 8 的提交号>'`。
 App 的包名带签名时加的后缀，用 `pymobiledevice3 apps list` 查，不写进仓库；远程拉起用 `pymobiledevice3 developer dvt launch <包名>`。
 
 - [ ] **Step 2: 默认方式下新包和旧包对得上**
 
-Run: `python ..\.superpowers\m3\ab.py new-default --latency 200 --still 60 --video 90 --no-restore -- --mode native`（参数和任务 1 的 `base-native` 一样：cpu709、裸码流，握手里不带显示选项）
+Run: `python ..\.superpowers\m3\ab.py new-default --latency 100 --still 60 --video 90 --no-restore -- --mode native`（参数和任务 1 的 `base-native` 一样：cpu709、裸码流，握手里不带显示选项）
 Expected: `display` 是 `layer/2`；恰好一帧、卡顿秒数和 `base-native` 在噪声范围内；**编码输出→显示比 `base-native` 高，高出的量约等于 `present_lead_ms_median`**（口径从「交给图层」换成了「目标显示时刻」；按节拍显示时这个差接近一个刷新周期）。把「新口径 − present_lead ≈ 旧口径」这一行算式写进记录，之后的表都用新口径。
 对不上（恰好一帧明显变差、`display` 不是 `layer/2`、没有 `present_lead_ms`）：先查任务 7 的改动，不往下做。
 
-- [ ] **Step 3: 新的两条显示路径能不能用、颜色对不对**
+- [ ] **Step 3: 另外三条显示路径各跑一轮短的：能不能用、颜色、主线程负担**
 
-`contents`、`metal` 各起一次副屏（`python -m usbscreen run --mode native <定下的> --display contents --queue 2 --ffmpeg ..\bin\ffmpeg.exe`，`metal` 同理），各截一张：
+带内数字分不出这几条路径谁上屏更早：按节拍显示的四种，回报里的「提交显示」填的都是同一个刷新回调给的目标时刻，谁在系统里多排了一帧带内看不见。所以这三条只看可用性，不进延迟的比较；**路径之间真实的上屏先后留给里程碑 5 用相机量**，记录里写明这一句。
 
-Run: `python ..\.superpowers\ipad_shot.py ..\.superpowers\shots\m3-contents.png --mode native`
-Run: `python ..\.superpowers\shot_colors.py ..\.superpowers\shots\m3-contents.png 2048 1536`
-Run: `python ..\.superpowers\shot_metrics.py ..\.superpowers\shots\m3-contents.png`
+顺序：`metal`（里程碑 7 必须用它，优先）、`timed`、`contents`（可选，时间不够就不测，记「未测」）。每条一轮：
+
+Run: `python ..\.superpowers\m3\ab.py p-metal --latency 0 --still 30 --video 60 --no-restore -- --mode native <定下的> --display metal --queue 2`
+接着不停副屏的话截不了图，所以另起一次副屏（同样的参数，`python -m usbscreen run …`）截图量颜色和线对，截完停掉：
+Run: `python ..\.superpowers\ipad_shot.py ..\.superpowers\shots\m3-metal.png --mode native`
+Run: `python ..\.superpowers\shot_colors.py ..\.superpowers\shots\m3-metal.png 2048 1536`
+Run: `python ..\.superpowers\shot_metrics.py ..\.superpowers\shots\m3-metal.png`
 
 | 看到的 | 结论 |
 |---|---|
-| 日志里 `iPad {…}` 的 `display` 是 `layer/2` 而不是请求的那种 | 这条路径在这台设备上造不出来（`Presenters.make` 返回了 `nil`）：记「不可用」，矩阵里跳过。`metal` 不可用要查原因（着色器编译失败的可能最大），因为里程碑 7 必须用它 |
-| 黑屏、花屏、画面比例不对 | 记「不可用」和现象，矩阵里跳过；`metal` 同样要查 |
-| 色条每通道差 ≤ 8、灰阶每级差 ≤ 6、1 像素线对三项 ≥ 95% | 可用，进矩阵 |
-| 颜色或线对不达标 | 记数字，矩阵里照跑（看延迟和节奏），但不能当默认 |
+| `display` 一列是 `layer/2` 而不是请求的那种 | 这条路径在这台设备上没建起来。原因在同一份日志的 `iPad {…}` 行里：找 `display_error`（着色器编不过、纹理建不起来等，原文照抄进记录）。`metal` 不可用必须查到原因，`contents` 不可用记一句即可 |
+| `display` 对，但 `display_error` 反复出现，或解码帧率正常而画面是黑的、花的、比例不对 | 记「不可用」和现象、`display_error` 原文 |
+| `display` 对；解码帧率中位 60；色条每通道差 ≤ 8、灰阶每级差 ≤ 6、1 像素线对三项 ≥ 95%；`tick_ms_max` 不比 `layer/2` 那一轮高出 4 ms 以上 | 可用。记下恰好一帧、`tick_ms_max`、解码帧率，和 `layer/2` 并排 |
+| 颜色或线对不达标 | 记数字；可用但不能当默认 |
 
-设计第 14 节第 13 项（4:2:0 的画面能不能直接当图层内容）在这里有了答案，写进记录。
+设计第 14 节第 13 项（4:2:0 的画面能不能直接当图层内容）测了 `contents` 就有答案，写进记录。
 
-- [ ] **Step 4: 矩阵**
+- [ ] **Step 4: 三种取法完整比：立即显示、按节拍排 1 帧、按节拍排 2 帧**
 
-九种组合，每种一轮（约 6 分钟）：
+三轮，每轮约 6 分钟，走两圈（标签后缀 `-1`、`-2`）：
 
 `python ..\.superpowers\m3\ab.py d-<名字> --latency 200 --still 60 --video 120 --no-restore -- --mode native <定下的> --display <方式> --queue <深度>`
 
 | 名字 | `--display` | `--queue` |
 |---|---|---|
 | `imm` | `immediate` | （不写） |
-| `layer1`、`layer2` | `layer` | 1、2 |
-| `timed1`、`timed2` | `timed` | 1、2 |
-| `cont1`、`cont2` | `contents` | 1、2 |
-| `metal1`、`metal2` | `metal` | 1、2 |
+| `layer1` | `layer` | 1 |
+| `layer2` | `layer` | 2 |
 
-每轮先看 `display` 一列是不是请求的那种。把 `ab.tsv` 里这九种的「静止」「放视频」两行和带内延迟整理成一张表，贴进记录第 6 节。
+每轮先看 `display` 一列是不是请求的那种。把这三种的「静止」「放视频」两行和带内延迟整理成一张表，贴进记录第 6 节。
 
 - [ ] **Step 5: 选**
 
 按下面的顺序定，不凭印象：
 
-1. **合格** = 静止段和放视频段的恰好一帧都 ≥ 0.99、`stall_per_10min` 都 ≤ 1、解码错误 0、第 3 步颜色可用。
-2. 合格的里面，取翻转→显示中位最低的。差不到 3 ms 的算并列：先取排队深度小的，再按 `layer`、`timed`、`contents`、`metal` 的顺序取（实现越简单越靠前）。
-3. 前两名各再跑一轮长的确认：`--latency 0 --still 300 --video 300`。两段的恰好一帧仍 ≥ 0.99、整轮 `stall_seconds` ≤ 1 才算数；不行就换下一名。
+1. **合格** = 两圈里静止段和放视频段的恰好一帧都 ≥ 0.99、`stall_per_10min` 都 ≤ 1、解码错误 0。
+2. 合格的里面，取翻转→显示中位（两圈均值）最低的。差不到 3 ms 的算并列，取排队深度小的；`immediate` 和 `layer1` 并列时取 `layer1`（哪一帧在哪个周期上屏是可控的）。
+3. 选中的再跑一轮长的确认：`--latency 0 --still 300 --video 300`。两段的恰好一帧仍 ≥ 0.99、整轮 `stall_seconds` ≤ 1 才算数；不行就换下一名。
 4. 没有合格的：
    - 排 2 帧的达标、排 1 帧的不达标 → 这是规格 8.2 说要提给使用者的取舍（多垫一帧换节奏）。把两者的延迟差和恰好一帧的差写清楚，带到任务 17 问。
-   - 都不达标，且任务 11 记下的帧间隔在放视频时明显成团（`< 5 ms` 的间隔超过一成）→ 派任务 15，做完用最好的两种组合加 `--min-gap-ms 13` 重跑本步。
+   - 都不达标，且任务 2.0 记下的帧间隔在放视频时明显成团（`< 5 ms` 的间隔超过一成）→ 派任务 15，做完用 `layer1`、`layer2` 加 `--min-gap-ms 13` 重跑第 4 步。
    - 仍不达标 → 取恰好一帧最高的那种做默认，差距写进记录，任务 18 的验收表如实写「未达标」和落在哪。
-5. 不管谁赢，都把 `metal` 和第一名的延迟差、节奏差单独写一行（规格 8.2：里程碑 7 做混合通路时必须换成它，届时的代价现在就记下）。
+5. 上屏的路径（系统视频图层、带时刻、图层内容、Metal）本里程碑**不换**：默认仍走系统视频图层（`layer` 或 `immediate`），因为换不换的依据（谁真的更早上屏）带内量不到。第 3 步的可用性结论和 `metal` 的 `tick_ms_max`、恰好一帧单独写一行，里程碑 5 相机复核、里程碑 7 换 Metal 时用。
 
 - [ ] **Step 6: 心跳往返为什么变慢**
 
-用第 4 步里 `imm` 和 `layer2` 两轮的放视频段，加任务 12 的 `sw1` 两轮，比五个数：心跳往返 99%、上行 99%、下行 99%、`pong_us_max`、`tick_ms_max`。
+平时每秒只有一条心跳，90 秒才 90 个样本，99% 分位就是最慢的那一条，说明不了问题。这一步把心跳间隔临时调到 0.1 秒（`ab.py --ping 0.1`，只在这个进程里改，不动代码），每轮放视频 120 秒约 1200 个样本。带 `--ping` 时「电脑每秒帧数」一列不能看。
+
+四轮：`python ..\.superpowers\m3\ab.py hb-<名字> --latency 0 --still 30 --video 120 --ping 0.1 --no-restore -- --mode native <定下的> …`
+
+| 名字 | 多带的参数 |
+|---|---|
+| `hb-imm` | `--display immediate` |
+| `hb-layer2` | `--display layer --queue 2` |
+| `hb-layer2-sw1` | `--display layer --queue 2 --switch-ms 1` |
+| `hb-imm-sw1` | `--display immediate --switch-ms 1`（最后一轮去掉 `--no-restore`） |
+
+每轮读放视频段的：往返 90%（`rtt_ms_p90`）、99%、**超过 5 ms 的条数 / 总条数**、上行 99%、下行 99%、`pong_us_max`、`tick_ms_max`。
+
+「明显降」的门槛（两条都满足才算）：往返 99% 降 ≥ 30%，且超过 5 ms 的条数降到一半以下。
 
 | 看到的 | 判断 | 处理 |
 |---|---|---|
-| 两种显示方式的往返 99% 都 ≤ 5 ms | 里程碑 2 看到的差别不是显示方式造成的（当时两个数来自不同时段、不同负载） | 不改，写进记录 |
-| 慢在下行；`pong_us_max` 小（不到 1000 µs）；`--switch-ms 1` 的两轮往返 99% 明显降 | 电脑的控制读线程在等解释器锁 | 任务 16 把 `SWITCH_MS` 设成 1（任务 12 已核过它不拖钩子回调） |
-| 慢在上行（上行 99% ≥ 4 ms），`pong_us_max` 小 | iPad 的控制读线程排不上 CPU（A7 只有两个核，解码回调、画面读线程、主线程在抢） | 派任务 14；装包后重跑 `layer2` 那一轮，看上行 99% 降没降 |
+| `hb-imm` 和 `hb-layer2` 的往返 99% 都 ≤ 5 ms，超过 5 ms 的都不到 1% | 里程碑 2 看到的差别不是显示方式造成的（当时两个数来自不同时段、不同负载、样本也少） | 不改，写进记录 |
+| 慢的那些条偏在下行；`pong_us_max` 小（不到 1000 µs）；带 `--switch-ms 1` 的那一轮比不带的「明显降」 | 电脑的控制读线程在等解释器锁 | 任务 16 把 `SWITCH_MS` 设成 1（任务 12 已核过它不拖钩子回调） |
+| 慢的那些条偏在上行（上行 99% ≥ 4 ms），`pong_us_max` 小 | iPad 的控制读线程排不上 CPU（A7 只有两个核，解码回调、画面读线程、主线程在抢） | 派任务 14；装包后重跑 `hb-layer2`，看是否「明显降」 |
 | `pong_us_max` ≥ 2000 µs | 应答卡在 iPad 这条连接的发送上 | 没有现成的小修：把数字和那几秒的日志带上，**停下汇报** |
 | `tick_ms_max` 经常超过 8 ms（`tick_ms_over8_seconds` 占一成以上） | 主线程一个刷新周期里干的活太多，光标也会受影响 | 记下是哪种显示方式；这种方式不能当默认，回第 5 步重选 |
 | 都对不上 | | **停下汇报**，不猜 |
 
-修完后的验证数字（往返 99% ≤ 5 ms）记进第 7 节；没达到也照实写。
+修完后的验证数字（同样用 `--ping 0.1` 量：往返 99% ≤ 5 ms、超过 5 ms 的不到 1%）记进第 7 节；没达到也照实写。
 
 Run: `git add docs/notes/step2-m3-experiments.md`
-Run: `git commit -m "M3 experiments: display path matrix on device; heartbeat round-trip diagnosis" -m "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"`
+Run: `git commit -m "M3 experiments: display pacing options on device; heartbeat round-trip diagnosis with dense pings" -m "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"`
 
 ---
 
@@ -3164,6 +3374,8 @@ diff --git a/ios/Sources/Server.swift b/ios/Sources/Server.swift
          videoGate.lock()  // 等旧画面连接手上那条消息交付完；之后它的消息不再交付
          stateLock.lock()
 ```
+
+本任务只动 iPad 端：不跑电脑端的全量测试（主控可能正在上机量延迟，Windows 上跑全量会抢 CPU）。
 
 - [ ] **Step 2: 提交并推送，等 CI**
 
@@ -3282,7 +3494,7 @@ diff --git a/pc/tests/test_main_supervise.py b/pc/tests/test_main_supervise.py
 ```
 
 Run: `python3 -m unittest discover -s pc/tests -t pc 2>&1 | tail -3`
-Expected: `Ran 434 tests`，`FAILED (errors=5, skipped=10)`
+Expected: `Ran 435 tests`，`FAILED (errors=5, skipped=10)`
 
 - [ ] **Step 2: 实现**
 
@@ -3290,7 +3502,7 @@ Expected: `Ran 434 tests`，`FAILED (errors=5, skipped=10)`
 diff --git a/pc/usbscreen/video.py b/pc/usbscreen/video.py
 --- a/pc/usbscreen/video.py
 +++ b/pc/usbscreen/video.py
-@@ -328,6 +328,24 @@
+@@ -334,6 +334,24 @@
                  pass
  
  
@@ -3407,9 +3619,9 @@ diff --git a/pc/usbscreen/__main__.py b/pc/usbscreen/__main__.py
 - [ ] **Step 3: 全量测试**
 
 Run: `python3 -m unittest discover -s pc/tests -t pc 2>&1 | tail -3`
-Expected: `Ran 434 tests`，`OK (skipped=10)`
+Expected: `Ran 435 tests`，`OK (skipped=10)`
 Run（Windows）: 同上
-Expected: `Ran 434 tests`，`OK`
+Expected: `Ran 435 tests`，`OK`
 
 - [ ] **Step 4: 提交**
 
@@ -3420,7 +3632,7 @@ Run: `git commit -m "PC: optional minimum gap between sent frames to pull apart 
 
 ### Task 16: 把结论落成默认值；更新测量手册
 
-**派发条件：** 任务 9～13 的结论都有了（任务 14、15 派了的话也已完成）。主控派发前把下表「定成什么」一列填上，实施者照填好的值改。
+**派发条件：** 任务 2.0、2.1、9、10、12、13 的结论都有了（任务 14、15 派了的话也已完成）。主控派发前把下表「定成什么」一列填上，实施者照填好的值改。
 
 **Files:**
 - Modify: `pc/usbscreen/video.py`
@@ -3436,28 +3648,31 @@ Run: `git commit -m "PC: optional minimum gap between sent frames to pull apart 
 
 | 默认值 | 在哪 | 定成什么（主控填） | 依据 |
 |---|---|---|---|
-| 截屏路径 | `video.CAPTURE` | `"vpp"` 或保持 `"cpu709"`：____ | 任务 9 第 6 步 |
-| `vpp` 的滤镜尾部、色彩、标记 | `video.CAPTURES["vpp"]` | 尾部 ____；`color` / `tag` 保持 `(1, 0)` / `COLOR_TAG`，或颜色不过时改 `(0, 0)` / `None`：____ | 任务 9 第 1、2、3、6 步 |
-| 输出封装 | `video.CONTAINER` | `"flv"` 或保持 `"h264"`：____ | 任务 10 第 4 步 |
+| 截屏路径 | `video.CAPTURE` | `"vpp"` 或保持 `"cpu709"`：____ | 任务 2.1、任务 10 第 2 步 |
+| `vpp` 的滤镜尾部、色彩、标记 | `video.CAPTURES["vpp"]` | 尾部 ____；`color` / `tag` 保持 `(1, 0)` / `COLOR_TAG`，或颜色不过时改 `(0, 0)` / `None`：____ | 任务 2.0、2.1、任务 9 第 1 步（dts 的处理） |
+| 输出封装 | `video.CONTAINER` | `"flv"` 或保持 `"h264"`：____ | 任务 9 第 2、3 步、任务 10 第 2 步 |
 | 编码参数 | `video.ENC_ARGS` | 末尾加 ____（没有留下的就不动） | 任务 12 第 2 步 |
 | 解释器切换间隔 | `__main__.SWITCH_MS` | `None` 或 `1`：____ | 任务 12 第 2 步、任务 13 第 6 步 |
-| iPad 默认显示方式 | `DisplayOptions.standard` | `DisplayOptions(kind: .____, queue: __)` | 任务 13 第 5 步（要问使用者的那种情况，等任务 17 之后再派本任务） |
+| 离线筛选默认用哪条路径 | `__main__.py` 的 `offline` 分支 | 跟着 `video.CAPTURE`，或固定 `"cpu709"`：____ | 任务 2.1 第 1 步 |
+| iPad 默认显示方式 | `DisplayOptions.standard` | `DisplayOptions(kind: .layer 或 .immediate, queue: __)`：____（上屏路径本里程碑不换） | 任务 13 第 5 步（要问使用者的那种情况，等任务 17 之后再派本任务） |
 
 - [ ] **Step 1: 改常量和它旁边的注释**
 
 每个常量旁边的注释写明：定成这个值的实测数字（一句）和出处（`docs/notes/step2-m3-experiments.md` 第几节）。`CAPTURE` 那行现有的注释讲的是 cpu709 为什么当过默认，挪到 `CAPTURES["cpu709"]` 条目上，不要删。保持不变的常量不动。
 
+离线筛选那一行：`CAPTURE` 改成了 `"vpp"`、而任务 2.1 第 1 步记下「offline 下 vpp 不通」（文件输入 `hwupload` 之后进不了 `vpp_amf`）时，`offline` 不带 `--capture` 就会全部失败。这时把 `main()` 里 `offline` 分支的 `capture = a.capture or video.CAPTURE` 改成 `capture = a.capture or "cpu709"`（`--paths` 那一支不用动，它本来就逐条试），旁边注明原因；`test_offline.py` 的 `test_defaults_follow_the_capture_path` 跟着改期望。offline 下 vpp 能通就不动。
+
 - [ ] **Step 2: 改测试**
 
 改了哪个常量就改盯着它的断言。原则：**讲默认值的用例改期望；讲别的事的用例，把它依赖的那个默认值显式写出来**（给 `ffmpeg_cmd` 传 `capture=` / `container=`，或 `mock.patch.object(video, "CONTAINER", "h264")`），不动它要测的东西。
 
-写计划时试过把 `CAPTURE` 改成 `"vpp"`、`CONTAINER` 改成 `"flv"`：429 个用例里下面 14 个变红，逐个处理（只改了其中一个常量时，红的是其中一部分，以实际跑出来的为准）：
+写计划时试过把 `CAPTURE` 改成 `"vpp"`、`CONTAINER` 改成 `"flv"`：430 个用例里下面 16 个变红，逐个处理（只改了其中一个常量时，红的是其中一部分，以实际跑出来的为准）：
 
 | 用例 | 怎么改 |
 |---|---|
 | `test_video_cmd`：`test_cmd_contains_capture_and_low_latency_encode`、`test_defaults_are_the_m2_choice` | 讲默认值：期望换成新默认的完整命令（后者改名 `test_defaults_are_the_m3_choice`） |
 | `test_video_cmd`：`test_container_default_is_read_at_call_time_and_checked` | 讲默认值：默认断言换成新值，里面打补丁的方向反过来 |
-| `test_video_cmd`：`test_module_defaults_are_read_at_call_time`、`test_colour_config_and_stream_tag_come_from_the_path_together`、`test_enc_args_replace_rate_control_block_only`、`test_vpp_path_stays_on_the_gpu_and_passes_frames_through` | 讲别的事：显式用 `container="h264"`（它们断言了 `dump_extra` 或 `-f h264`） |
+| `test_video_cmd`：`test_module_defaults_are_read_at_call_time`、`test_colour_config_and_stream_tag_come_from_the_path_together`、`test_enc_args_replace_rate_control_block_only`、`test_vpp_path_stays_on_the_gpu_and_passes_frames_through`、`test_bgra_path_hands_bgra_to_the_encoder`、`test_paths_are_the_four_that_work_and_never_draw_the_mouse` | 讲别的事：显式用 `container="h264"`（它们断言了 `dump_extra`、`-f h264`，或断言旧路径的命令里没有 `-fps_mode`——FLV 下会多出 `-fps_mode cfr`） |
 | `test_stream`：`test_no_periodic_keyframes_and_fps_parameter` | 讲别的事（不发周期关键帧、帧率参数）：显式传 `capture="cpu709"`、`container="h264"` |
 | `test_main_supervise`：`test_session_gets_size_build_tap_and_fps_aware_command`、`test_native_mode_finds_2048x1536_and_runs_session_at_60`、`test_container_reaches_the_ffmpeg_command_and_the_mode_line` | 讲默认值怎么传到会话：期望换成新默认（滤镜图、`-bsf:v`、日志里的路径名和封装） |
 | `test_main_supervise`：`test_capture_and_enc_args_reach_the_ffmpeg_command` | 讲别的事：`self.a.container = "h264"` |
@@ -3475,11 +3690,12 @@ Run: `git commit -m "PC: optional minimum gap between sent frames to pull apart 
 ## 12. 对比实验一键跑（里程碑 3 起）
 
 改了截屏、编码、封装、显示方式里的任何一项，都用同一个流程量前后：停日常副屏 → `measure latency` 200 次翻转 → 静止 60 秒 → Edge 在虚拟屏全屏放 1080p 视频 90 秒 → 恢复日常副屏。
-工具是 `.superpowers\m3\ab.py`（不在仓库里；里面写死了虚拟屏在桌面 x=1920 起、测试视频和 Edge 配置目录的位置，换了机器先改）。
+工具是 `.superpowers\m3\ab.py`（不在仓库里；虚拟屏的位置它自己现查，测试视频和 Edge 配置目录的位置是写死的，换了机器先改）。
 
     python ..\.superpowers\m3\ab.py <标签> --latency 200 --still 60 --video 90 -- --mode native <要比的参数>
 
-- 结果追加到 `.superpowers\m3\ab.tsv`，每轮两行（静止、放视频）。
+- 结果追加到 `.superpowers\m3\ab.tsv`，每轮两行（静止、放视频）。各段按日志行号截，跨零点不受影响。
+- 查心跳往返加 `--ping 0.1`（心跳间隔临时改成 0.1 秒，样本多十倍）：看 `rtt_ms_p90`、99% 和「超过 5 ms 的条数 / 总条数」；这时「电脑每秒帧数」一列不能看。
 - 要比的参数：`--capture`（截屏路径）、`--container`（封装）、`--enc-args`（编码参数）、`--display` 和 `--queue`（iPad 怎么显示、排几帧）、`--switch-ms`（解释器线程切换间隔）。
 - **同一组参数两遍的翻转→显示中位能差 <任务 1 量到的噪声底> ms。** 判「有没有收益」要对照和候选交替各跑两遍，候选两遍都更好、均值差至少 3 ms 才算。
 - 数「每秒真实新画面」用 `.superpowers\m3\flvprobe.py`，必须带 `-fps_mode passthrough`（ffmpeg 默认会按固定帧率补重复帧，补出来的也算一帧，会骗人）。
@@ -3487,14 +3703,15 @@ Run: `git commit -m "PC: optional minimum gap between sent frames to pull apart 
 ## 13. 口径变化（里程碑 3 起）
 
 - 帧回报里的「提交显示」时刻从「交给图层的那一刻」改成了**目标显示时刻**（下一个刷新时刻）。所以「编码输出→提交显示」「翻转→提交显示」比里程碑 1、2 的同名数字大，大出来的量是汇总里的「交给图层→目标显示时刻」（按节拍显示时约一个刷新周期，立即显示时平均约半个）。和旧数字比：旧口径 ≈ 新口径 − 这一项。
-- iPad 每秒统计里的 `display` 是实际生效的显示方式；和请求的不一样，说明那种方式在这台设备上建不起来，已退回系统视频图层。
+- 按节拍显示的几条上屏路径（系统视频图层、带时刻、图层内容、Metal）回报的都是同一个刷新回调给的目标时刻，**带内数字分不出它们谁更早上屏**，要比得用相机。
+- iPad 每秒统计里的 `display` 是实际生效的显示方式；和请求的不一样，说明那种方式在这台设备上建不起来，已退回系统视频图层；原因在同一行的 `display_error` 里。
 - 心跳往返拆成了上行（电脑发出→iPad 收到）和下行。两程是按对时偏移换算的，单条不准，只看慢的那些偏在哪一程。
 ```
 
 - [ ] **Step 4: 全量测试**
 
 Run: `python3 -m unittest discover -s pc/tests -t pc 2>&1 | tail -3`
-Expected: `Ran 429 tests`（派过任务 15 则是 434），`OK (skipped=10)`；用例数不变（只改期望，不加不减）
+Expected: `Ran 430 tests`（派过任务 15 则是 435），`OK (skipped=10)`；用例数不变（只改期望，不加不减）
 Run（Windows）: 同上
 Expected: 同样的总数，`OK`
 
@@ -3574,7 +3791,7 @@ Expected: 两段的 `one_frame_tick_ratio` ≥ 0.99；两段 `stall_seconds` 合
 
 1. 差多少、落在四段里的哪一段（翻转→编码输出、编码输出→iPad 收完、收完→解码完、解码完→显示），每段现在的中位和「改动前」的中位。
 2. 这一段里还剩什么没做、各自能省多少的估计和依据。「翻转→编码输出」里：桌面合成和轮询式截屏的等待是固有的（规格 3.3 估 0～16.7 ms 各一次）；编码器内部排队、ffmpeg 命令行在帧与帧之间的调度，只有把编码器搬进主程序才看得见、控制得了。
-3. **问题 5 的检查点。** 如果差距主要在「翻转→编码输出」，而任务 9、10、12 已经把命令行上能调的都调过：把上面的数字摆给使用者，说明两条路——甲，按现在的数字收下里程碑 3，这一段留到里程碑 6 的原型一起解决；乙，把里程碑 6 里「编码器进主程序」的原型提前做。**这是问题 5 的范围，由使用者定；计划不预设，主控不代选。** 使用者的原话和日期记进验收记录。
+3. **问题 5 的检查点。** 如果差距主要在「翻转→编码输出」，而任务 2.0、10、12 已经把命令行上能调的都调过：把上面的数字摆给使用者，说明两条路——甲，按现在的数字收下里程碑 3，这一段留到里程碑 6 的原型一起解决；乙，把里程碑 6 里「编码器进主程序」的原型提前做。**这是问题 5 的范围，由使用者定；计划不预设，主控不代选。** 使用者的原话和日期记进验收记录。
 
 - [ ] **Step 7: 写验收记录并提交**
 
@@ -3617,10 +3834,9 @@ Expected: 两段的 `one_frame_tick_ratio` ≥ 0.99；两段 `stall_seconds` 合
 |---|---|---|---|
 | 截屏路径 cpu709 → vpp（每秒真实新画面；翻转→显示中位） | | | |
 | 封装 裸码流 → FLV（翻转→编码输出中位） | | | |
-| 编码参数 `-async_depth 1` | | | |
-| 编码参数 `-latency 1` | | | |
+| 编码参数 `-async_depth 1 -latency 1` | | | |
 | 解释器切换间隔 5 ms → 1 ms（心跳往返 99%；钩子回调 99%） | | | |
-| iPad 显示方式（九种组合里选定的那种对里程碑 2 末的 layer/2） | | | |
+| iPad 显示的取法（立即 / 排 1 帧 / 排 2 帧里选定的那种，对里程碑 2 末的 layer/2） | | | |
 | （派了才填）控制读线程优先级；电脑端拉开发帧间隔 | | | |
 
 ## 4. 延迟分段，和没达标的项
@@ -3637,7 +3853,7 @@ Expected: 两段的 `one_frame_tick_ratio` ≥ 0.99；两段 `stall_seconds` 合
 ## 5. 未核实事项的结论
 
 - 设计第 14 节第 13 项（4:2:0 的画面直接当图层内容）：____
-- 第 14 项（全屏不透明的 Metal 图层是否少一帧）：带内量不到真实上屏时刻，只能记 `metal` 和别的方式的带内差 ____；留给里程碑 5 相机复核。
+- 第 14 项（全屏不透明的 Metal 图层是否少一帧）：带内量不到真实上屏时刻；本里程碑只记 `metal` 建不建得起来、颜色、主线程每拍耗时 ____；先后留给里程碑 5 相机复核。
 - dts 警告的原因：____
 - 心跳往返变慢的原因：____
 
@@ -3661,6 +3877,8 @@ Run: `git push origin m3-latency`
 |---|---|---|
 | 12 节「编码器直接吃 BGRA」 | 不重做；换成 ddagrab → `vpp_amf` → `h264_amf` 的显卡内路径 | BGRA 直接进编码器里程碑 2 已做（`bgra`），放视频时掉帧；主控实测 `vpp_amf` 放视频时仍是 60 张 |
 | 6.2「去掉 `format=nv12`」之外没提帧同步 | `vpp` 路径固定带 `-fps_mode passthrough`；旧路径不带 | 实测现在的 60 帧有一半是 ffmpeg 补的重复帧；旧路径本来就出不满 60 张，去掉补帧 iPad 反而收不到 60 帧，所以只有出得满的路径才关 |
+| 6.2 没提换封装会影响补帧 | 路径没指定帧同步方式、封装是 FLV 时，命令里显式写 `-fps_mode cfr` | ffmpeg 对 FLV 默认不补帧，不写的话旧路径一换封装帧数掉一半 |
+| 8.2「每种用 4.1 甲和 4.2 跑 10 分钟」三条路径都比延迟 | 完整比的只有立即 / 排 1 帧 / 排 2 帧；另三条路径各跑一轮短的验可用性 | 按节拍显示时各路径回报的是同一个目标时刻，带内分不出先后；真实上屏差留给里程碑 5 相机 |
 | 6.2「FLV…参数集单独一个包，电脑转成画面配置消息」 | 拆帧器把参数集拼回第一帧前面，交出 Annex-B；下游一行不改 | 留存码流、回放文件、`split_frame` 都按「第一帧带参数集的 Annex-B」写的；转一道的开销是每帧一次内存拷贝 |
 | 6.2「不行的退路：管道空闲 2 ms 就当这帧收完」 | 不做 | 写计划时已用软件编码验过 FLV 逐帧写出；`h264_amf` 下不成立就停下汇报，不上这个不可靠的办法 |
 | 8.2「三个候选和两种缓冲取法做成可切换（握手里的选项）」 | 握手里两个可选字段 `display`、`queue`；另保留 `immediate`（里程碑 1 的做法）当对照 | 主控要求在新截屏路径下把「立即显示」也重新比 |
@@ -3684,24 +3902,24 @@ Run: `git push origin m3-latency`
 
 ## 自查记录
 
-**规格覆盖：** 见开头「范围对照」，内容 9 条、验收 5 条都有任务。主控交代的七项按原顺序对应：① 任务 2、9；② 任务 3、10；③ 任务 11、15；④ 任务 12；⑤ 任务 5～8、13、14；⑥ 任务 12、18；⑦ 任务 18。另外覆盖设计第 14 节第 13、14 项（任务 13 第 3 步、验收记录第 5 节）、第 15 节风险「FLV 输出不是逐帧立即写出」（任务 10 第 1 步）和「Metal 路径并不比现有图层好」（可切换，任务 13 第 5 步按数字选）。
+**规格覆盖：** 见开头「范围对照」，内容 9 条、验收 5 条都有任务。主控交代的七项按原顺序对应：① 任务 2.0、2、2.1、9、10；② 任务 3、9、10；③ 任务 2.0、15；④ 任务 12；⑤ 任务 5～8、13、14；⑥ 任务 12、18；⑦ 任务 18。另外覆盖设计第 14 节第 13、14 项（任务 13 第 3 步、验收记录第 5 节）、第 15 节风险「FLV 输出不是逐帧立即写出」（任务 9 第 2 步）和「Metal 路径并不比现有图层好」（可切换；带内比不出来，任务 13 第 3 步只验可用性，先后留给里程碑 5）。
 
 **占位符检查：** 实施者任务 2～8、14、15 里没有「待定」。任务 16 的表里「定成什么」一列由主控在派发前填，每格写了依据来自哪个任务的哪一步。实验记录和验收记录模板里的 `__` 是填写位置，任务 18 第 7 步用 `grep` 确认填完。
 
 **代码验证：**
-- 任务 2、3、4、5、15 的 Python 补丁：写完计划后从本文件里把代码块原样抽出来，按任务顺序应用到仓库现状（提交 69310e5 的 `pc/`、`shared/`，内容同 main 7574ff1）上。每个任务先只放测试和样例（红），再放实现（绿）。红的时候依次是 `failures=2, errors=4`、`failures=5, errors=3`、`errors=6`、`failures=1, errors=4`、`errors=5`；绿的时候 WSL（Python 3.12）依次是 397、416、424、429、434 个全过（各跳过 10 个）。任务 5 之后和任务 15 之后的状态在 Windows（Python 3.14）上各跑了一遍：429、434 个全过，没有跳过。
-- `flv.py` 另用本机 ffmpeg 9.1 的 libx264 软件编码小样对过真实的 FLV 输出（帧数、片 NAL 逐字节、色彩标记、到达时刻，见「已核实的事实」）。`h264_amf` 的 FLV 输出没有跑，任务 10 第一次真跑。
-- 任务 16 的「14 个变红的用例」是把两个常量实际改掉后跑出来的名单，不是估的。
+- 任务 2、3、4、5、15 的 Python 补丁：写完计划后从本文件里把代码块原样抽出来，按任务顺序应用到仓库现状（提交 69310e5 的 `pc/`、`shared/`，内容同 main 7574ff1）上。每个任务先只放测试和样例（红），再放实现（绿）。红的时候依次是 `failures=2, errors=4`、`failures=5, errors=7`、`errors=6`、`failures=1, errors=4`、`errors=5`；绿的时候 WSL（Python 3.12）依次是 397、417、425、430、435 个全过（各跳过 10 个）。审查前的版本在 Windows（Python 3.14）上跑过任务 5 之后和任务 15 之后两个状态（当时是 429、434 个，全过，没有跳过）；审查后加的一个用例（FLV 下显式固定帧率）只在 WSL 上重放过，Windows 没有重跑（主控正在上机测量，不去抢 CPU），由任务 3 的实施者第一次在 Windows 上跑。
+- `flv.py` 另用本机 ffmpeg 9.1 的 libx264 软件编码小样对过真实的 FLV 输出（帧数、片 NAL 逐字节、色彩标记、到达时刻，见「已核实的事实」）。`h264_amf` 的 FLV 输出没有跑，任务 9 第一次真跑。
+- 任务 16 的「16 个变红的用例」是把两个常量实际改掉后跑出来的名单，不是估的。
 - 任务 6、7、8、14 的 Swift 代码没有在本机编译过，验证是 CI；补丁是对仓库现状的真实差异（不是手写的）。任务 6 测试里色彩的码值和期望用 Python 按同一组公式验算过。标了〔未核实〕的：`CMTimebaseCreateWithMasterClock` 的 Swift 参数标签、主机时钟和 `CACurrentMediaTime` 同一时基、IOSurface 直接当图层内容、运行时编译着色器。
 - 主控工具 `ab.py` 的汇总部分用假日志试过（窗口截取、每秒帧数、延迟行的解析）；起进程和放视频的部分、`vppcolor.py`、`flvcheck.py` 只做了语法检查，第一次用时先看输出是否合理。
-- 没有实测过、由上机步骤回答的假设：`vpp_amf` 带显式色彩选项能不能跑、转出来的矩阵和范围（任务 9）；dts 警告的原因（任务 9）；`hwupload` 后接 `vpp_amf` 能不能用（任务 9 第 3 步，备了实截的办法）；`h264_amf` 出 FLV 是否逐帧写出、`h264_metadata` 是否进了 FLV 的参数集（任务 10）；九种显示组合在新截屏路径下的延迟和节奏（任务 13）；心跳变慢的原因（任务 13 第 6 步）。
+- 没有实测过、由上机步骤回答的假设：`vpp_amf` 转出来的矩阵和范围（任务 2.1；带显式色彩选项能跑已由主控实测）；dts 警告在两种真实封装下的表现（任务 9 第 1 步）；`hwupload` 后接 `vpp_amf` 能不能用（任务 2.1 第 1 步，备了实截的办法）；`h264_amf` 出 FLV 是否逐帧写出、`h264_metadata` 是否进了 FLV 的参数集、`-fps_mode cfr` 在 FLV 下是否把帧数补回 60（任务 9、任务 10 的 `c7-flv` 一轮）；三种取法在新截屏路径下的延迟和节奏、Metal 等路径建不建得起来（任务 13）；心跳变慢的原因（任务 13 第 6 步）。
 
 **名字和类型一致性（跨任务核对过的）：**
-- `Capture(tail, color, tag, pre, fps_mode)`（任务 2）↔ `offline.encode_cmd` 用 `pre`（任务 2）↔ 任务 9 的临时脚本用 `_replace(tail=…)`。
-- `video.CONTAINERS` / `CONTAINER` / `ffmpeg_cmd(container=)`（任务 3）↔ `--container`（任务 3）↔ `flvcheck.py`（任务 10）↔ 任务 16。
+- `Capture(tail, color, tag, pre, fps_mode)`（任务 2）↔ `offline.encode_cmd` 用 `pre`（任务 2）↔ 任务 2.1 的临时脚本用 `_replace(tail=…)`。
+- `video.CONTAINERS` / `CONTAINER` / `ffmpeg_cmd(container=)`（任务 3）↔ `--container`（任务 3）↔ `flvcheck.py`（任务 9）↔ 任务 16。`video.sync_args(capture, container)`（任务 2 定义、任务 3 加第二个参数）只在 `ffmpeg_cmd` 里用。
 - 显示方式的五个名字：`protocol.DISPLAYS`（任务 5）↔ `DisplayKind` 的原始值（任务 6，有测试断言顺序和拼写）↔ `--display` 的可选值（任务 5）↔ 任务 13 的矩阵。`queue` 的取值 `(1, 2)` 同理。
 - 握手字段 `display`、`queue`：`hello_extra`（任务 5）↔ 样例 `hello_display`（任务 5）↔ `DisplayOptions(hello:)`（任务 6，测试直接解这条样例）。
-- 统计键 `display`、`pong_us_max`、`tick_ms_max`、`present_lead_ms`：`PacingStats.take()` / `sendStats`（任务 6、7）↔ `measure.summarize_log`（任务 4）↔ `ab.py` 的 `KEYS`（任务 1）。
+- 统计键 `display`、`pong_us_max`、`tick_ms_max`、`present_lead_ms`：`PacingStats.take()` / `sendStats`（任务 6、7）↔ `measure.summarize_log`（任务 4）↔ `ab.py` 的 `KEYS`（任务 1）。`display_error`（任务 8）只进日志，汇总不读，任务 13 第 3 步直接看 `iPad {…}` 行。
 - `rtt_up_ms`、`rtt_down_ms`：`control._dispatch`（任务 4）↔ `summarize_log`（任务 4）↔ 任务 13 第 6 步的判定表。
 - `ServerDelegate.serverControlUp(_ peer:)`：`Server.swift` 和 `App.swift` 在任务 7 的同一个提交里一起改。
 - 样例数 25：`test_protocol_v2.py`（任务 5）↔ `CoreTests.swift`（任务 6）。
@@ -3710,7 +3928,7 @@ Run: `git push origin m3-latency`
 
 | 文件 / 接口 | 谁产出 | 谁使用 | 注意 |
 |---|---|---|---|
-| `pc/usbscreen/video.py` | 2（`Capture` 加字段、`vpp`、`sync_args`），3（`CONTAINER`、`encode_args(container=)`、`VideoSource` 选拆帧器），15（`spaced`，条件），16（默认值） | 9～13 的全部上机步骤 | 2、3 之后默认命令和里程碑 2 逐项相同，16 才变。四个补丁按 2 → 3 →（15）→ 16 的顺序，每个以上一个之后的文件为底 |
+| `pc/usbscreen/video.py` | 2（`Capture` 加字段、`vpp`、`sync_args`），3（`CONTAINER`、`encode_args(container=)`、`VideoSource` 选拆帧器），15（`spaced`，条件），16（默认值） | 2.1、9～13 的全部上机步骤 | 2、3 之后默认命令和里程碑 2 逐项相同，16 才变。四个补丁按 2 → 3 →（15）→ 16 的顺序，每个以上一个之后的文件为底 |
 | `pc/usbscreen/flv.py` | 3 | `video.VideoSource` | 交出的是 Annex-B；参数集只拼在它后面的第一帧上 |
 | `pc/usbscreen/__main__.py` | 3（`--container`、日志行尾的封装），4（`SWITCH_MS`、`--switch-ms`），5（`--display`、`--queue`），15（`--min-gap-ms`，条件），16（`SWITCH_MS` 的值） | `ab.py` 透传这些参数 | 补丁必须按 3 → 4 → 5 →（15）的顺序，不能并行；参数名改了要同步任务 9～13 的命令和测量手册 |
 | `pc/usbscreen/control.py` | 4（往返两程），5（`handshake(extra=)`） | `session.run_session` | 两个补丁动的是不同函数，顺序 4 → 5 |
@@ -3720,10 +3938,10 @@ Run: `git push origin m3-latency`
 | `shared/protocol-v2-vectors.json` | 5 | 5 的 Python 测试、6 的 Swift 测试 | 5 提交后不推送；6 推送时两边一起过 CI。条数 25 两边测试里都写死了 |
 | 握手里的 `display`、`queue` | 电脑端 5；iPad 端 6（解析）、7（生效） | 13 才第一次真机对接 | 两端只靠样例和「协议改动速查」对齐；13 第 2、4 步每轮都先核统计里的 `display` |
 | `ios/Core/Sources/USBScreenCore/DisplayOptions.swift` | 6；16 改 `standard` | 7（`DisplayOptions`、`Vsync`）、8（`YCbCr`） | 6 里因编译错误改了名字或签名，主控派 7、8 前同步进任务文本 |
-| `ios/Sources/Presenters.swift` | 7（协议、系统视频图层），8（另两种） | `App.swift` | 8 的补丁以 7 之后的文件为底 |
+| `ios/Sources/Presenters.swift` | 7（协议、系统视频图层），8（Metal、图层内容、失败原因） | `App.swift` | 8 的补丁以 7 之后的文件为底；8 还在 `App.swift` 的 `sendStats` 加一行、在 `VideoDecoder.swift` 加一个画面属性 |
 | `ios/Sources/Server.swift` | 7（握手内容交给 App、应答耗时），14（优先级，条件） | `App.swift` | 7 改了 `ServerDelegate` 的方法签名，`App.swift` 必须同一个提交 |
 | `t_present` 的含义 | 7 | 电脑端 `on_ack`、`LatencyProbe`（都不用改）；13 第 2 步核对新旧口径 | 装新包之前的数字是旧口径，之后是新口径；记录里每张表写明口径 |
 | 对比工具 `.superpowers/m3/ab.py` | 1 | 9、10、12、13、18 | 不进仓库；标签别重名（结果按标签追加在同一个 tsv 里） |
-| 各项结论（路径、封装、编码参数、切换间隔、显示方式） | 9、10、12、13（17） | 16（落地） | 16 派发前主控把值填进任务文本 |
+| 各项结论（路径、封装、编码参数、切换间隔、显示方式） | 2.0、2.1、9、10、12、13（17） | 16（落地） | 16 派发前主控把值填进任务文本 |
 
-顺序：【1】→ 2 → 3 → 4 → 5 → 6 → 7 → 8；【9】→【10】→【11】→【12】在任务 5 之后就可以开始，和 6～8 并行（主控的上机实验不改仓库里的代码，实施者的 iPad 任务不碰 `pc/`）；→【13】→（14）→（15）→ 16 →【17】→【18】。共 18 个任务，带【】的是主控（加使用者）任务，带（）的是条件任务。实施者任务逐个做（共用一个工作树）。任务 13 第 5 步落到「要问使用者」那一支时，顺序变成【17】在 16 之前。
+顺序：【1】→【2.0】→ 2 →【2.1】→ 3 → 4 → 5 → 6 → 7 → 8；【9】→【10】→【12】在任务 5 之后就可以开始，和 6～8 并行（主控的上机实验不改仓库里的代码；实施者的 iPad 任务不碰 `pc/`，也不跑电脑端的全量测试）；→【13】（可以等使用者在场）→（14）→（15）→ 16 →【17】→【18】。编号到 18，另有 2.0、2.1 两个主控任务，原任务 11 并入了 2.0，实际 19 个；带【】的是主控（加使用者）任务，带（）的是条件任务。实施者任务逐个做（共用一个工作树）。任务 13 第 5 步落到「要问使用者」那一支时，顺序变成【17】在 16 之前。
