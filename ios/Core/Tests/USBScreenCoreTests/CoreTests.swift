@@ -38,8 +38,8 @@ final class VectorTests: XCTestCase {
     }
 
     func testAllVectorsPresent() {
-        XCTAssertEqual(list.count, 24)
-        XCTAssertEqual(vectors.count, 24)
+        XCTAssertEqual(list.count, 25)
+        XCTAssertEqual(vectors.count, 25)
     }
 
     func testHeader() {
@@ -628,12 +628,140 @@ final class PacingStatsTests: XCTestCase {
         XCTAssertEqual(w.take()["ticks_step2"] as? Int, 1)
     }
 
+    func testTickTimeAndPresentLeadAreReportedOnlyWhenSampled() {
+        var s = PacingStats()
+        s.tickTook(ms: 1.234); s.tickTook(ms: 9.876); s.tickTook(ms: 0.5)
+        s.presented(leadMs: 16); s.presented(leadMs: 17)
+        let d = s.take()
+        XCTAssertEqual(d["tick_ms_max"] as! Double, 9.88, accuracy: 0.001)
+        XCTAssertEqual(d["present_lead_ms"] as! Double, 16.5, accuracy: 0.001)
+        // 取走就清零；下一秒没记过就没有这两个键
+        let empty = s.take()
+        XCTAssertNil(empty["tick_ms_max"])
+        XCTAssertNil(empty["present_lead_ms"])
+        // 只记了其中一项时只多出那一项
+        s.tickTook(ms: 0)
+        XCTAssertEqual(Set(s.take().keys), ["ticks0", "ticks1", "ticks2p", "gap_max", "inflight_max", "ticks_step2", "tick_ms_max"])
+    }
+
     func testPercentileNearestRank() {
         let v = (1...100).map(Double.init)
         XCTAssertEqual(PacingStats.percentile(v, 50), 50)
         XCTAssertEqual(PacingStats.percentile(v, 99), 99)
         XCTAssertEqual(PacingStats.percentile([7], 99), 7)
         XCTAssertEqual(PacingStats.percentile([], 50), 0)
+    }
+}
+
+final class DisplayOptionsTests: XCTestCase {
+    func testStandardIsThePacedLayerWithTwoFrameQueue() {
+        XCTAssertEqual(DisplayOptions.standard, DisplayOptions(kind: .layer, queue: 2))
+        XCTAssertEqual(DisplayOptions(hello: [:]), DisplayOptions.standard)   // 旧的电脑端不带这两个字段
+        XCTAssertEqual(DisplayOptions.standard.label, "layer/2")
+        XCTAssertTrue(DisplayOptions.standard.paced)
+    }
+
+    func testEveryKindParsesFromItsNameAndLabelsItself() {
+        XCTAssertEqual(DisplayKind.allCases.map { $0.rawValue }, ["immediate", "layer", "timed", "contents", "metal"])
+        for kind in DisplayKind.allCases {
+            let o = DisplayOptions(hello: ["display": kind.rawValue, "queue": 1])
+            XCTAssertEqual(o, DisplayOptions(kind: kind, queue: 1))
+            XCTAssertEqual(o.paced, kind != .immediate)
+            XCTAssertEqual(o.label, kind == .immediate ? "immediate" : "\(kind.rawValue)/1")
+        }
+    }
+
+    func testEachFieldFallsBackOnItsOwn() {
+        // 一个字段不认识不连累另一个
+        XCTAssertEqual(DisplayOptions(hello: ["display": "opengl", "queue": 1]), DisplayOptions(kind: .layer, queue: 1))
+        XCTAssertEqual(DisplayOptions(hello: ["display": "metal", "queue": 3]), DisplayOptions(kind: .metal, queue: 2))
+        XCTAssertEqual(DisplayOptions(hello: ["display": "metal", "queue": 0]), DisplayOptions(kind: .metal, queue: 2))
+        XCTAssertEqual(DisplayOptions(hello: ["display": 7, "queue": "1"]), DisplayOptions.standard)
+        XCTAssertEqual(DisplayOptions(hello: ["display": "timed", "queue": 1.5]), DisplayOptions(kind: .timed, queue: 2))
+        XCTAssertEqual(DisplayOptions(hello: ["display": NSNull()]), DisplayOptions.standard)
+    }
+
+    func testQueueIsClampedWhenBuiltDirectly() {
+        XCTAssertEqual(DisplayOptions(kind: .layer, queue: 0).queue, 1)
+        XCTAssertEqual(DisplayOptions(kind: .layer, queue: 9).queue, 2)
+    }
+
+    /// 电脑端发来的握手样例（shared/ 里的 hello_display）解出来就是「自己画、只留最新」。
+    func testSharedHelloVectorCarriesDisplayOptions() {
+        let v = sharedJSON("protocol-v2-vectors.json").first { $0["name"] as? String == "hello_display" }!
+        let payload = hex(v["hex"] as! String).dropFirst(Wire.headerSize)
+        let peer = Wire.parseHello(Data(payload))!
+        XCTAssertEqual(DisplayOptions(hello: peer), DisplayOptions(kind: .metal, queue: 1))
+        XCTAssertEqual(peer["role"] as? String, "control")
+    }
+}
+
+final class VsyncTests: XCTestCase {
+    func testNextRefreshAtOrAfterAMoment() {
+        let p = 1.0 / 60
+        XCTAssertEqual(Vsync.next(after: 9.9, lastTarget: 10, period: p), 10)            // 还没到上次给的目标时刻：就是它
+        XCTAssertEqual(Vsync.next(after: 10, lastTarget: 10, period: p), 10)
+        XCTAssertEqual(Vsync.next(after: 10.001, lastTarget: 10, period: p), 10 + p, accuracy: 1e-9)
+        XCTAssertEqual(Vsync.next(after: 10 + p, lastTarget: 10, period: p), 10 + p, accuracy: 1e-9)
+        XCTAssertEqual(Vsync.next(after: 10 + 2.5 * p, lastTarget: 10, period: p), 10 + 3 * p, accuracy: 1e-9)
+    }
+
+    func testBadInputsReturnTheMomentItself() {
+        XCTAssertEqual(Vsync.next(after: 5, lastTarget: 1, period: 0), 5)
+        XCTAssertEqual(Vsync.next(after: 5, lastTarget: 1, period: -1), 5)
+        XCTAssertEqual(Vsync.next(after: 5, lastTarget: .nan, period: 1), 5)
+        XCTAssertEqual(Vsync.next(after: 5, lastTarget: 1, period: .infinity), 5)
+    }
+}
+
+final class YCbCrTests: XCTestCase {
+    private func check(_ c: (r: Double, g: Double, b: Double), _ r: Double, _ g: Double, _ b: Double,
+                       file: StaticString = #filePath, line: UInt = #line) {
+        // 码值取整带来的误差不到 0.005（半个码值约 0.002，三个分量叠加）
+        XCTAssertEqual(c.r, r, accuracy: 0.006, file: file, line: line)
+        XCTAssertEqual(c.g, g, accuracy: 0.006, file: file, line: line)
+        XCTAssertEqual(c.b, b, accuracy: 0.006, file: file, line: line)
+    }
+
+    func testLimitedRangeBlackWhiteAndGrey() {
+        for bt709 in [true, false] {
+            check(YCbCr.rgb(y: 16, cb: 128, cr: 128, bt709: bt709, fullRange: false), 0, 0, 0)
+            check(YCbCr.rgb(y: 235, cb: 128, cr: 128, bt709: bt709, fullRange: false), 1, 1, 1)
+            check(YCbCr.rgb(y: 126, cb: 128, cr: 128, bt709: bt709, fullRange: false), 0.502, 0.502, 0.502)
+        }
+    }
+
+    func testFullRangeBlackAndWhite() {
+        check(YCbCr.rgb(y: 0, cb: 128, cr: 128, bt709: true, fullRange: true), 0, 0, 0)
+        check(YCbCr.rgb(y: 255, cb: 128, cr: 128, bt709: true, fullRange: true), 1, 1, 1)
+    }
+
+    /// 纯色的码值取自测试图色条的理论值（BT.709 有限范围：红 63/102/240，绿 173/42/26，蓝 32/240/118）。
+    func testBT709LimitedPrimaries() {
+        check(YCbCr.rgb(y: 63, cb: 102, cr: 240, bt709: true, fullRange: false), 1, 0, 0)
+        check(YCbCr.rgb(y: 173, cb: 42, cr: 26, bt709: true, fullRange: false), 0, 1, 0)
+        check(YCbCr.rgb(y: 32, cb: 240, cr: 118, bt709: true, fullRange: false), 0, 0, 1)
+    }
+
+    /// BT.601 有限范围的红是 81/90/240；拿 709 的系数去解就不是纯红——两套系数确实不同。
+    func testBT601DiffersFromBT709() {
+        check(YCbCr.rgb(y: 81, cb: 90, cr: 240, bt709: false, fullRange: false), 1, 0, 0)
+        let wrong = YCbCr.rgb(y: 81, cb: 90, cr: 240, bt709: true, fullRange: false)
+        XCTAssertGreaterThan(abs(wrong.g), 0.03)
+    }
+
+    func testShaderParamsLayout() {
+        let p = YCbCr.shaderParams(bt709: true, fullRange: false, lumaWidth: 2048)
+        XCTAssertEqual(p.count, 8)
+        XCTAssertEqual(p[0], 16.0 / 255.0, accuracy: 1e-6)
+        XCTAssertEqual(p[1], 255.0 / 219.0, accuracy: 1e-6)
+        XCTAssertEqual(p[2], 255.0 / 224.0, accuracy: 1e-6)
+        XCTAssertEqual(p[3], 0.5 / 2048.0, accuracy: 1e-9)       // 色度取样右移半个亮度像素
+        XCTAssertEqual(p[4], 1.5748, accuracy: 1e-4)
+        XCTAssertEqual(p[5], 0.1873, accuracy: 1e-4)
+        XCTAssertEqual(p[6], 0.4681, accuracy: 1e-4)
+        XCTAssertEqual(p[7], 1.8556, accuracy: 1e-4)
+        XCTAssertEqual(YCbCr.shaderParams(bt709: true, fullRange: true, lumaWidth: 0)[0...3], [0, 1, 1, 0])
     }
 }
 

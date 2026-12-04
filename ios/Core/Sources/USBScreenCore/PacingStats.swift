@@ -11,6 +11,9 @@ struct PacingStats {
     private var lastArrival: Double?    // 上一次解码回调的时刻（秒），跨秒延续
     private var arrivals: [Double] = [] // 解码回调间隔，毫秒
     private var cursor: [Double] = []   // 光标从钩子时刻到下一个刷新时刻，毫秒
+    private var tickMsMax: Double?      // 主线程处理一个刷新周期最长花了多久，毫秒；这一秒没记过为 nil
+    private var leadSum = 0.0           // 各帧「交给图层 → 目标显示时刻」之和，毫秒
+    private var leadCount = 0
 
     /// 每个刷新周期调用一次；newFrames 是上个周期以来新解出的帧数。
     mutating func tick(newFrames: Int) {
@@ -36,6 +39,10 @@ struct PacingStats {
     }
 
     mutating func cursorDelay(ms: Double) { cursor.append(ms) }
+    /// 主线程处理完一个刷新周期（取帧、显示、记统计）用了多久。主线程忙不忙看它。
+    mutating func tickTook(ms: Double) { tickMsMax = max(tickMsMax ?? 0, ms) }
+    /// 显示了一帧：从交给图层到它的目标显示时刻还有多久。帧回报里报的是目标时刻，靠它换算回「交给图层的时刻」。
+    mutating func presented(leadMs: Double) { leadSum += leadMs; leadCount += 1 }
     mutating func inflight(_ n: Int) { inflightMax = max(inflightMax, n) }
 
     /// 最近秩法分位数，p 取 0~100；空数组返回 0。
@@ -49,7 +56,7 @@ struct PacingStats {
     private static func r2(_ v: Double) -> Double { return (v * 100).rounded() / 100 }
 
     /// 取走这一秒的统计（规格 9.6 的字段名）并清零；连续无新帧的计数和上一帧到达时刻不清。
-    /// 这一秒没有样本时不输出 arrive_ms_* / cursor_ms_* 这几个键（写 0 会被当成真实数值）。
+    /// 这一秒没有样本时不输出 arrive_ms_* / cursor_ms_* / tick_ms_max / present_lead_ms 这几个键（写 0 会被当成真实数值）。
     mutating func take() -> [String: Any] {
         var out: [String: Any] = [
             "ticks0": ticks0, "ticks1": ticks1, "ticks2p": ticks2p, "gap_max": gapMax, "ticks_step2": step2,
@@ -65,9 +72,12 @@ struct PacingStats {
             out["cursor_ms_p95"] = PacingStats.r2(PacingStats.percentile(cursor, 95))
             out["cursor_ms_max"] = PacingStats.r2(m)
         }
+        if let m = tickMsMax { out["tick_ms_max"] = PacingStats.r2(m) }
+        if leadCount > 0 { out["present_lead_ms"] = PacingStats.r2(leadSum / Double(leadCount)) }
         // gapMax 清零；跨秒还在继续的空档由下一次 tick 里的 max(gapMax, gap) 带上
         ticks0 = 0; ticks1 = 0; ticks2p = 0; gapMax = 0; inflightMax = 0; step2 = 0
         arrivals.removeAll(); cursor.removeAll()
+        tickMsMax = nil; leadSum = 0; leadCount = 0
         return out
     }
 }
