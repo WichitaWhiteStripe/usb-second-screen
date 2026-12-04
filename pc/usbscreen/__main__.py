@@ -298,6 +298,19 @@ def replay(a, ap):
 
 
 DEFAULT_MODE = "smooth"  # 使用者选定过渡方案后改这里（里程碑 2 任务 15）
+# 解释器在线程之间切换的间隔（毫秒）。None 是 Python 默认的 5 ms：控制读线程、鼠标钩子回调要等别的线程让出解释器锁，
+# 最坏等满这么久。规格 6.2 的实验项；实测结论和取值见 docs/notes/step2-m3-experiments.md
+SWITCH_MS = None
+
+
+def apply_switch_interval(ms):
+    """把解释器的线程切换间隔设成 ms 毫秒（None 时用 SWITCH_MS，再是 None 就不动）。返回实际设的值或 None。"""
+    ms = SWITCH_MS if ms is None else ms
+    if ms is None:
+        return None
+    sys.setswitchinterval(ms / 1000)
+    log(f"解释器线程切换间隔 {ms:g} ms")
+    return ms
 
 
 def main(argv=None):
@@ -325,6 +338,8 @@ def main(argv=None):
     ap.add_argument("--enc-args", help='替换默认编码参数（实验用），例如 "-usage ultralowlatency -rc cbr -b:v 15M -maxrate 20M"；默认见 video.ENC_ARGS')
     ap.add_argument("--container", choices=list(video.CONTAINERS),
                     help="ffmpeg 输出的封装（实验用，默认见 video.CONTAINER）：h264 是裸码流，flv 每帧带长度、不用等下一帧")
+    ap.add_argument("--switch-ms", type=float,
+                    help="解释器线程切换间隔，毫秒（实验用，0.1～100；不写用 SWITCH_MS，再没有就是 Python 默认的 5）")
     ap.add_argument("--scale", type=int, help="measure chart：虚拟屏的 Windows 缩放百分比（不写就读系统当前值）")
     ap.add_argument("--flips", type=int, default=200, help="measure latency：要配成多少次翻转")
     ap.add_argument("--dump-dir", default="decode-dumps", help="iPad 报解码错误时，出错前 2 秒的码流存到这里")
@@ -355,6 +370,9 @@ def main(argv=None):
         offline.screen(a.ffmpeg, ffprobe, a.ref, a.out, a.fps, size, capture, matrix, full, names=names)
         return
     a.switch = not a.keep_display
+    if a.switch_ms is not None and not 0.1 <= a.switch_ms <= 100:
+        ap.error("--switch-ms 在 0.1～100 之间")
+    apply_switch_interval(a.switch_ms)
     if a.command == "measure" and a.arg == "replay":
         return replay(a, ap)
     if a.command == "run":

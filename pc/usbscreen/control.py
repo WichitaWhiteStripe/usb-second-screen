@@ -187,6 +187,12 @@ class ControlChannel:
                     rtt = self.clock.on_pong(t, t_rx, now_us())
                     if rtt is not None:
                         self.stats.add("rtt_ms", round(rtt / 1000, 2))
+                        # 把往返拆成两段，看慢的是哪一程。上行 = 电脑发出 → iPad 收到（iPad 的时刻按对时偏移换回电脑时钟），
+                        # 下行 = 其余（iPad 发应答、USB、电脑读线程轮到）。偏移取自最近 10 次里往返最短的那次，
+                        # 那一次按两程各半算；所以单看一条不准，看的是慢的那些条偏在哪一程
+                        up = t_rx - self.clock.offset_us - t
+                        self.stats.add("rtt_up_ms", round(up / 1000, 2))
+                        self.stats.add("rtt_down_ms", round((rtt - up) / 1000, 2))
                 cb = self._watch.pop(seq, None)
                 if cb is not None:
                     cb()

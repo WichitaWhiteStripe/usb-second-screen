@@ -120,6 +120,26 @@ class ChannelTest(unittest.TestCase):
         self.assertEqual(len(self.stats.take()["rtt_ms"]), 1)
         self.assertGreaterEqual(len(self.seconds), 2)
 
+    def test_round_trip_is_split_into_up_and_down_legs(self):
+        self.ch.PING_INTERVAL = 60
+        self.start()
+        seq, t = p.unpack(p.PING, read_msgs(self.ipad, 1)[0][1])
+        self.ipad.sendall(p.pack(p.PONG, seq, t, t + 7_000_000))          # 第一条立刻回：对时偏移由它定，两程各半
+        time.sleep(0.2)
+        self.ch.ping()
+        seq, t = p.unpack(p.PING, read_msgs(self.ipad, 1)[0][1])
+        time.sleep(0.15)                                                   # iPad「收到」得很快，应答却晚了 150 ms 才回
+        self.ipad.sendall(p.pack(p.PONG, seq, t, t + 7_000_000 + 1000))
+        time.sleep(0.2)
+        d = self.stats.take()
+        rtt, up, down = d["rtt_ms"], d["rtt_up_ms"], d["rtt_down_ms"]
+        self.assertEqual((len(rtt), len(up), len(down)), (2, 2, 2))
+        for r, u, dn in zip(rtt, up, down):
+            self.assertAlmostEqual(u + dn, r, delta=0.02)                  # 两程加起来就是往返
+        self.assertAlmostEqual(up[0], rtt[0] / 2, delta=0.02)
+        self.assertLess(up[1], 20)                                         # 慢的那条：慢在下行
+        self.assertGreater(down[1], 130)
+
     def test_ping_callback_and_rtt_skip(self):
         self.ch.PING_INTERVAL = 60
         self.start()

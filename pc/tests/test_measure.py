@@ -157,6 +157,29 @@ class SummarizeM1Test(unittest.TestCase):
         self.assertIsNone(s["queue_avg_median"])
         self.assertIn("排队超深丢掉的帧数: None", measure.format_summary(s))
 
+    def test_m3_fields_rtt_legs_ipad_timings_display_and_stall_rate(self):
+        lines = ['10:00:01.000 PC {"rtt_ms": [2.0, 9.0], "rtt_up_ms": [1.0, 1.5], "rtt_down_ms": [1.0, 7.5]}',
+                 "10:00:01.100 iPad {'ticks1': 60, 'gap_max': 0, 'pong_us_max': 120, 'tick_ms_max': 2.5, 'display': 'layer/2', 'present_lead_ms': 15.9}",
+                 "10:00:02.100 iPad {'ticks1': 57, 'ticks0': 3, 'gap_max': 3, 'pong_us_max': 900, 'tick_ms_max': 9.25, 'display': 'layer/2'}",
+                 "10:00:03.100 iPad {'ticks1': 60, 'gap_max': 1, 'pong_us_max': 80, 'tick_ms_max': 1.0, 'display': 'metal/1', 'present_lead_ms': 16.3}"]
+        s = measure.summarize_log(lines)
+        self.assertEqual((s["rtt_up_ms_p50"], s["rtt_up_ms_p99"], s["rtt_down_ms_p50"], s["rtt_down_ms_p99"]), (1.0, 1.5, 1.0, 7.5))
+        self.assertEqual((s["pong_us_max"], s["tick_ms_max"], s["tick_ms_over8_seconds"]), (900, 9.25, 1))
+        self.assertEqual(s["display"], "layer/2、metal/1")
+        self.assertEqual(s["present_lead_ms_median"], 16.1)                         # 两秒有这一项：15.9、16.3 的中位
+        self.assertEqual((s["stall_seconds"], s["stall_per_10min"]), (1, 200.0))    # 3 秒里 1 秒 → 每 10 分钟 200 秒
+        text = measure.format_summary(s)
+        self.assertIn("心跳下行（iPad→电脑）ms 99%: 7.5", text)
+        self.assertIn("iPad 的显示方式/排队深度（统计里报的）: layer/2、metal/1", text)
+        self.assertIn("同上，折算成每 10 分钟的秒数: 200.0", text)
+
+    def test_old_log_without_m3_fields_gives_none(self):
+        s = measure.summarize_log(M1_LOG.splitlines())
+        for key in ("rtt_up_ms_p99", "rtt_down_ms_p99", "pong_us_max", "tick_ms_max", "tick_ms_over8_seconds", "display",
+                    "present_lead_ms_median"):
+            self.assertIsNone(s[key], key)
+        self.assertIsNone(measure.summarize_log([])["stall_per_10min"])
+
     def test_stall_second_counts_gap_of_exactly_three(self):
         lines = [f"10:00:0{i}.000 iPad {{'gap_max': {g}, 'ticks1': 60}}" for i, g in enumerate([2, 3, 4], 1)]
         self.assertEqual(measure.summarize_log(lines)["stall_seconds"], 2)

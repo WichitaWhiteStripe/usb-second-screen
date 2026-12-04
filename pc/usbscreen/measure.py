@@ -83,6 +83,8 @@ def summarize_log(lines):
     size, send, hook = pc.get("bytes", []), pc.get("send_ms", []), [v for v in pc.get("hook_ms", []) if v <= HOOK_MS_MAX_VALID]
     cb = pc.get("hook_cb_us", [])
     rtt, o2p, unacked, events = pc.get("rtt_ms", []), pc.get("out2present_ms", []), pc.get("unacked", []), pc.get("events", [])
+    up, down = pc.get("rtt_up_ms", []), pc.get("rtt_down_ms", [])
+    shown = [d["display"] for d in ipad if isinstance(d.get("display"), str)]
     t0, t1, t2, gap = col("ticks0"), col("ticks1"), col("ticks2p"), col("gap_max")
     ticks = sum(t0) + sum(t1) + sum(t2)
     step2, modes = col("ticks_step2"), pc.get("modes", [])
@@ -90,6 +92,17 @@ def summarize_log(lines):
     return {
         "rtt_n": len(rtt), "rtt_ms_p50": percentile(rtt, 50), "rtt_ms_p99": percentile(rtt, 99),
         "rtt_ms_max": max(rtt) if rtt else None,
+        # 往返拆成两程（里程碑 3 起电脑端才记；旧日志里没有，给 None）
+        "rtt_up_ms_p50": percentile(up, 50), "rtt_up_ms_p99": percentile(up, 99),
+        "rtt_down_ms_p50": percentile(down, 50), "rtt_down_ms_p99": percentile(down, 99),
+        # iPad 自己量的两项（里程碑 3 的 App 才报）：发一条心跳应答最长花多久、主线程一个刷新周期里最长忙多久
+        "pong_us_max": max(col("pong_us_max"), default=None),
+        "tick_ms_max": max(col("tick_ms_max"), default=None),
+        "tick_ms_over8_seconds": sum(1 for v in col("tick_ms_max") if v > 8) if col("tick_ms_max") else None,
+        # 里程碑 3 的 App 起，帧回报里的「提交显示」时刻是目标显示时刻（下一个刷新时刻），不再是交给图层的那一刻；
+        # 这一项是两者之差。要和旧口径（里程碑 1、2 的数字）比：旧口径 ≈ 新口径 − 这一项
+        "present_lead_ms_median": statistics.median(col("present_lead_ms")) if col("present_lead_ms") else None,
+        "display": "、".join(dict.fromkeys(shown)) if shown else None,
         "out2present_ms_p50": percentile(o2p, 50), "out2present_ms_p95": percentile(o2p, 95),
         "out2present_ms_p99": percentile(o2p, 99),
         "unacked_max": max(unacked) if unacked else None,
@@ -103,6 +116,8 @@ def summarize_log(lines):
         "mode": "、".join(dict.fromkeys(modes)) if modes else None,
         "ticks0": sum(t0), "ticks2p": sum(t2),
         "gap_max": max(gap) if gap else None, "stall_seconds": sum(1 for v in gap if v >= 3),
+        # 折算成每 10 分钟几秒，长短不一的测量之间才好比（验收线是 10 分钟 ≤ 1）
+        "stall_per_10min": round(sum(1 for v in gap if v >= 3) * 600 / len(ipad), 2) if ipad else None,
         "inflight_max": max(col("inflight_max"), default=None),
         # 按刷新节拍显示之后才有这两个键；旧日志里没有，给 None
         "queue_max": max(col("queue_max"), default=None),
@@ -134,7 +149,7 @@ def summarize_log(lines):
 
 
 LABELS = [
-    ("mode", "模式（日志里出现过的）"),
+    ("mode", "模式（日志里出现过的）"), ("display", "iPad 的显示方式/排队深度（统计里报的）"),
     ("lines_read", "读到的日志行数"), ("lines_bad", "格式不对被跳过的统计行"), ("ipad_seconds", "iPad 统计的秒数"),
     ("fps_median", "解码帧率中位"), ("fps_min", "解码帧率最低"), ("fps_below_58", "帧率低于 58 的秒数"),
     ("fps_below_28", "帧率低于 28 的秒数（30 帧模式看这项）"),
@@ -151,13 +166,20 @@ LABELS = [
     ("hook_cb_us_p99", "钩子回调自身耗时 µs 99%"), ("hook_cb_us_max", "钩子回调自身耗时 µs 最大"),
     ("rtt_n", "心跳往返样本数"), ("rtt_ms_p50", "心跳往返 ms 中位"), ("rtt_ms_p99", "心跳往返 ms 99%"),
     ("rtt_ms_max", "心跳往返 ms 最大"),
+    ("rtt_up_ms_p50", "心跳上行（电脑→iPad）ms 中位"), ("rtt_up_ms_p99", "心跳上行（电脑→iPad）ms 99%"),
+    ("rtt_down_ms_p50", "心跳下行（iPad→电脑）ms 中位"), ("rtt_down_ms_p99", "心跳下行（iPad→电脑）ms 99%"),
+    ("pong_us_max", "iPad 发心跳应答耗时 µs 最大"), ("tick_ms_max", "iPad 主线程单个刷新周期耗时 ms 最大"),
+    ("tick_ms_over8_seconds", "iPad 主线程单个周期耗时超过 8 ms 的秒数"),
     ("out2present_ms_p50", "编码输出→提交显示 ms 中位"), ("out2present_ms_p95", "编码输出→提交显示 ms 95%"),
-    ("out2present_ms_p99", "编码输出→提交显示 ms 99%"), ("unacked_max", "未确认帧数 最大"),
+    ("out2present_ms_p99", "编码输出→提交显示 ms 99%"),
+    ("present_lead_ms_median", "交给图层→目标显示时刻 ms（各秒均值的中位；有这一项时上面三项算到目标显示时刻）"),
+    ("unacked_max", "未确认帧数 最大"),
     ("realigns", "重新对齐次数"), ("keyframe_requests", "iPad 要完整帧次数"),
     ("one_frame_tick_ratio", "恰好一帧新画面的刷新周期占比"),
     ("two_tick_ratio", "每两个刷新周期恰好一帧的占比（30 帧模式看这项）"), ("ticks0", "没有新帧的刷新周期数"),
     ("ticks2p", "有两帧以上新帧的刷新周期数"), ("gap_max", "连续没有新帧的最长周期数"),
-    ("stall_seconds", "出现 ≥3 个周期没有新帧的秒数"), ("inflight_max", "在解码中的帧数 最大"),
+    ("stall_seconds", "出现 ≥3 个周期没有新帧的秒数"), ("stall_per_10min", "同上，折算成每 10 分钟的秒数"),
+    ("inflight_max", "在解码中的帧数 最大"),
     ("queue_max", "等待显示的帧数 最大"), ("late_drop", "排队超深丢掉的帧数"),
     ("queue_avg_median", "排队深度均值（各秒中位）"),
     ("cursor_ms_p50_median", "光标带内延迟 ms 中位（各秒中位的中位）"),

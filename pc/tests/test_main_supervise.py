@@ -523,6 +523,44 @@ class MeasureLatencyMainTest(unittest.TestCase):
         self.assertTrue(any("找不到 1600x1200 的虚拟屏" in l for l in logs), logs)
 
 
+class SwitchIntervalTest(unittest.TestCase):
+    """解释器线程切换间隔：命令行给了用命令行的，没给用模块默认值，都没有就不动。"""
+
+    def run_main(self, argv):
+        logs, seen = [], []
+        with mock.patch.object(sys, "setswitchinterval", seen.append), mock.patch.object(m, "reconfigure_output"), \
+                mock.patch.object(m, "log", logs.append), mock.patch.object(m, "supervise", lambda a: None), \
+                contextlib.redirect_stderr(io.StringIO()):
+            m.main(argv)
+        return seen, logs
+
+    def test_default_leaves_the_interpreter_alone(self):
+        self.assertEqual(self.run_main(["run"]), ([], []))
+
+    def test_command_line_value_is_applied_in_seconds_and_logged(self):
+        seen, logs = self.run_main(["run", "--switch-ms", "1"])
+        self.assertEqual(seen, [0.001])
+        self.assertEqual(logs, ["解释器线程切换间隔 1 ms"])
+
+    def test_module_default_applies_when_the_flag_is_absent_and_the_flag_wins(self):
+        with mock.patch.object(m, "SWITCH_MS", 0.5):
+            self.assertEqual(self.run_main(["run"])[0], [0.0005])
+            self.assertEqual(self.run_main(["run", "--switch-ms", "2"])[0], [0.002])
+
+    def test_out_of_range_is_a_usage_error(self):
+        for bad in ("0", "0.05", "101"):
+            with self.subTest(bad), self.assertRaises(SystemExit):
+                self.run_main(["run", "--switch-ms", bad])
+
+    def test_summarize_does_not_touch_it(self):
+        seen = []
+        with mock.patch.object(sys, "setswitchinterval", seen.append), mock.patch.object(m, "reconfigure_output"), \
+                mock.patch.object(m, "SWITCH_MS", 1), mock.patch("builtins.open", mock.mock_open(read_data="")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            m.main(["summarize", "x.log"])
+        self.assertEqual(seen, [])
+
+
 class LogFormatTest(unittest.TestCase):
     def test_log_line_has_millisecond_timestamp(self):
         out = io.StringIO()
