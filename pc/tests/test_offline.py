@@ -40,6 +40,26 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(plain[plain.index("-bsf:v") + 1], "dump_extra")
         self.assertEqual(plain[plain.index("-vf") - 2:plain.index("-vf")], ["-i", "ref.mkv"])
         self.assertEqual(cmd[-3:], ["-f", "h264", "o.h264"])
+        # 输出不按固定帧率补帧：参考片段有漏帧时，补出来的帧会让 PSNR 按序号对错位
+        i = cmd.index("-fps_mode")
+        self.assertEqual(cmd[i:i + 2], ["-fps_mode", "passthrough"])
+        self.assertLess(cmd.index("ref.mkv"), i)                           # 是输出选项，在输入之后
+        self.assertEqual(plain[plain.index("-fps_mode") + 1], "passthrough")
+
+    def test_ref_frames_cmd_counts_packets(self):
+        self.assertEqual(offline.ref_frames_cmd("fp", "ref.mkv"),
+                         ["fp", "-v", "error", "-select_streams", "v:0", "-count_packets",
+                          "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", "ref.mkv"])
+
+    def test_framemd5_cmd_and_parse(self):
+        self.assertEqual(offline.framemd5_cmd("ff", "ref.mkv"),
+                         ["ff", "-hide_banner", "-loglevel", "error", "-i", "ref.mkv", "-map", "0:v:0", "-f", "framemd5", "-"])
+        text = ("#format: frame checksums\n#stream#, dts, pts, duration, size, hash\n"
+                "0,          0,          0,        1, 12582912, aaaa\n0,          1,          1,        1, 12582912, bbbb\n\n")
+        self.assertEqual(offline.parse_framemd5(text), ["aaaa", "bbbb"])
+
+    def test_segments_keep_a_guard_band_inside_each_part_of_the_clip(self):
+        self.assertEqual(offline.SEGMENTS, [("滚动", 0.5, 3.5), ("静止", 5.5, 9.5), ("拖窗口", 10.5, 14.5), ("视频", 17, 20)])
 
     def test_psnr_cmd_converts_reference_with_the_stream_matrix(self):
         cmd = offline.psnr_cmd("ff", "a.h264", "ref.mkv", 30, "bt601", True, "a.log")
@@ -63,6 +83,33 @@ class CommandTest(unittest.TestCase):
 
     def test_parse_sizes(self):
         self.assertEqual(offline.parse_sizes("10078\n2934,\n\nx\n 12 \n"), [10078, 2934, 12])
+
+
+class StillStartTest(unittest.TestCase):
+    """静止起点：滚动段之后，第一个「它后面连续 0.25 秒的帧都和它一模一样」的参考帧。"""
+
+    @staticmethod
+    def hashes(n, same_from, extra_dups=()):
+        out = [f"h{i}" if i < same_from else "still" for i in range(n)]
+        for i in extra_dups:
+            out[i] = out[i - 1]
+        return out
+
+    def test_finds_the_first_frame_of_the_still_picture(self):
+        self.assertEqual(offline.still_start(self.hashes(600, 297), 60), 297)     # 不是整 5 秒（300）也找得到
+        self.assertEqual(offline.still_start(self.hashes(40, 10), 2), 10)
+
+    def test_duplicates_inside_the_scroll_part_are_ignored(self):
+        # 3.5 秒之前的重复帧（截屏补帧、滚动中的停顿）不看
+        self.assertEqual(offline.still_start(self.hashes(600, 300, extra_dups=(50, 51, 52, 100)), 60), 300)
+
+    def test_a_short_repeat_is_not_the_still_part(self):
+        # 3.5 秒之后只重复了两三帧（不到 0.25 秒）：还在动，不算
+        self.assertEqual(offline.still_start(self.hashes(600, 300, extra_dups=(230, 231, 250)), 60), 300)
+
+    def test_none_when_the_picture_never_stops(self):
+        self.assertIsNone(offline.still_start(self.hashes(600, 600), 60))
+        self.assertIsNone(offline.still_start([], 60))
 
 
 class ChartTest(unittest.TestCase):
@@ -90,6 +137,11 @@ class ScreenTest(unittest.TestCase):
         def fake_run(cmd, **kw):
             seen.append(cmd)
             joined = " ".join(cmd)
+            if "-count_packets" in cmd:
+                return types.SimpleNamespace(returncode=0, stdout="40\n", stderr="")
+            if "framemd5" in cmd:                               # 第 10 帧起画面不再变（正好第 5 秒）
+                return types.SimpleNamespace(returncode=0, stderr="", stdout="#hash\n" + "".join(
+                    f"0, {i}, {i}, 1, 3072, {'still' if i >= 10 else i}\n" for i in range(40)))
             if "ffprobe" in cmd[0]:
                 return types.SimpleNamespace(returncode=0, stdout="\n".join(["5000"] * 10 + ["100"] * 30), stderr="")
             if "psnr=stats_file=" in joined:
@@ -119,7 +171,11 @@ class ScreenTest(unittest.TestCase):
         self.assertEqual(r["segments"]["视频"]["bytes_max"], 100)
         self.assertEqual((r["bytes_max_kb"], r["frames"]), (4.9, 40))
         self.assertEqual(r["chart"]["vlines"], 1.0)
-        self.assertEqual(lines[0], offline.HEADER)
+        self.assertEqual(lines[0], offline.HEADER + "（静止起点：参考片段第 10 帧，5.00 秒）")
+        self.assertEqual(sum("-count_packets" in c for c in seen), 1)        # 参考片段的帧数只数一次（两个候选）
+        self.assertEqual(sum("framemd5" in c for c in seen), 1)
+        charts = [c for c in seen if c[-1].endswith(".chart.h264")]
+        self.assertTrue(charts and all(c[c.index("-fps_mode") + 1] == "passthrough" for c in charts))
         self.assertTrue(lines[1].startswith("base | "))
         self.assertIn("编码失败：Invalid argument", lines[2])
         self.assertTrue(os.path.exists(os.path.join(out, "chart.ppm")))
@@ -136,12 +192,15 @@ class ScreenTest(unittest.TestCase):
 
         def fake_run(cmd, **kw):
             seen.append((cmd, kw.get("cwd")))
+            if "-count_packets" in cmd:
+                return types.SimpleNamespace(returncode=0, stdout="40\n", stderr="")
             return types.SimpleNamespace(returncode=1, stdout="", stderr="nope")
 
         rel_ff = os.path.join("..", "bin", "ffmpeg.exe")
         offline.screen(rel_ff, "ffprobe", os.path.join("clips", "ref.mkv"), "out", 2, (32, 32), "cpu", "bt601", False,
                        names=["base"], run=fake_run, log=lambda line: None)
-        cmd, _ = seen[0]
+        self.assertEqual(seen[0][0][-1], os.path.join(os.getcwd(), "clips", "ref.mkv"))   # 数参考帧数那条也用绝对路径
+        cmd = next(c for c, _ in seen if c[-1].endswith("base.h264"))
         self.assertTrue(os.path.isabs(cmd[0]), cmd[0])                       # 带目录的程序路径
         ref, out = cmd[cmd.index("-i") + 1], cmd[-1]
         self.assertEqual(ref, os.path.join(os.getcwd(), "clips", "ref.mkv"))
@@ -157,14 +216,15 @@ class ScreenTest(unittest.TestCase):
         def fake_run(cmd, **kw):
             seen.append((cmd, kw.get("cwd")))
             bad = "psnr=stats_file=" in " ".join(cmd)
-            return types.SimpleNamespace(returncode=1 if bad else 0, stdout="", stderr="No such file or directory" if bad else "")
+            return types.SimpleNamespace(returncode=1 if bad else 0, stdout="40\n" if "-count_packets" in cmd else "",
+                                         stderr="No such file or directory" if bad else "")
 
         lines = []
         res = offline.screen("ffmpeg", "ffprobe", "ref.mkv", tmp.name, 2, (32, 32), "cpu", "bt601", False,
                              names=["base"], run=fake_run, log=lines.append)
         self.assertEqual(res, {})
         self.assertEqual(lines[1], "base | PSNR 对比失败：No such file or directory")
-        psnr_cmd, cwd = seen[1]
+        psnr_cmd, cwd = next((c, d) for c, d in seen if "psnr=stats_file=" in " ".join(c))
         self.assertEqual(cwd, os.path.abspath(tmp.name))                     # 在输出目录里跑
         self.assertTrue(all(os.path.isabs(psnr_cmd[i + 1]) for i, c in enumerate(psnr_cmd) if c == "-i"), psnr_cmd)
 
@@ -178,16 +238,21 @@ class ScreenFailureTest(unittest.TestCase):
                              names=["base", "high"], run=fake, log=lines.append)
         return res, lines
 
-    def base_fake(self, chart=None, probe_rc=0):
+    def base_fake(self, chart=None, probe_rc=0, ref_frames="40\n", ref_rc=0, stream_frames=40, psnr_frames=40):
+        self.cmds = []
+
         def fake(cmd, **kw):
+            self.cmds.append(cmd)
             joined = " ".join(cmd)
             ok = types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            if "-count_packets" in cmd:
+                return types.SimpleNamespace(returncode=ref_rc, stdout=ref_frames, stderr="ref.mkv: Invalid data")
             if "ffprobe" in cmd[0]:
-                return types.SimpleNamespace(returncode=probe_rc, stdout="100\n" * 40, stderr="no such stream")
+                return types.SimpleNamespace(returncode=probe_rc, stdout="100\n" * stream_frames, stderr="no such stream")
             if "psnr=stats_file=" in joined:
                 name = joined.rsplit("stats_file=", 1)[1].split()[0]
                 with open(os.path.join(kw["cwd"], name), "w", encoding="utf-8") as f:
-                    f.write("".join(f"n:{i} psnr_y:45.00\n" for i in range(40)))
+                    f.write("".join(f"n:{i} psnr_y:45.00\n" for i in range(psnr_frames)))
             elif chart and (cmd[-1].endswith(".chart.yuv") or cmd[-1].endswith(".chart.h264")):
                 return chart(cmd)
             return ok
@@ -211,6 +276,30 @@ class ScreenFailureTest(unittest.TestCase):
             return types.SimpleNamespace(returncode=0, stdout="", stderr="")
         _, lines = self.run_screen(self.base_fake(bad))
         self.assertIn("base | 测试图失败：取帧失败：Output file is empty", lines)
+
+    def test_frame_count_mismatch_skips_the_candidate_and_says_which_counts(self):
+        # 参考片段漏帧（38 帧）而码流被补成 40 帧：按序号对 PSNR 就错位了，不出数
+        for kw, want in ((dict(ref_frames="38\n"), "码流 40、PSNR 40、参考 38"),
+                         (dict(stream_frames=40, psnr_frames=38), "码流 40、PSNR 38、参考 40"),
+                         (dict(stream_frames=39, psnr_frames=39), "码流 39、PSNR 39、参考 40")):
+            res, lines = self.run_screen(self.base_fake(**kw))
+            self.assertEqual(res, {}, kw)
+            self.assertEqual(lines[1:], [f"base | 帧数对不上：{want}", f"high | 帧数对不上：{want}"])
+            self.assertEqual(sum("-count_packets" in c for c in self.cmds), 1)   # 参考帧数只数一次
+            self.assertFalse(any(c[-1].endswith(".chart.h264") for c in self.cmds))  # 跳过的候选不再编测试图
+
+    def test_reference_frame_count_that_cannot_be_read_stops_the_screening(self):
+        for kw in (dict(ref_rc=1), dict(ref_frames="N/A\n")):
+            res, lines = self.run_screen(self.base_fake(**kw))
+            self.assertEqual(res, {})
+            self.assertEqual(len(lines), 1, lines)
+            self.assertTrue(lines[0].startswith("数不出参考片段的帧数"), lines)
+            self.assertEqual(len(self.cmds), 1)                               # 一个候选都没编
+
+    def test_header_says_so_when_the_still_start_was_not_found(self):
+        res, lines = self.run_screen(self.base_fake())                        # 假的 framemd5 没有输出
+        self.assertEqual(lines[0], offline.HEADER + "（没找到静止起点，按第 5 秒算）")
+        self.assertEqual(res["base"]["settle"], 0)                            # 第 10 帧（5 秒 × 2 帧）起就是 45 dB
 
     def test_ffprobe_failure_is_reported_with_its_reason(self):
         res, lines = self.run_screen(self.base_fake(probe_rc=1))

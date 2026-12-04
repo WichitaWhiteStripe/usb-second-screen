@@ -3,6 +3,8 @@
 只调 ffmpeg / ffprobe，不截屏、不连 iPad。
 
 参考片段的约定（录制方法见里程碑 2 计划任务 13）：0～5 秒滚动，5～10 秒静止文字，10～15 秒拖窗口，15～20 秒放视频。
+各段的实际起止和约定会差零点几秒，所以统计时每段掐头去尾（SEGMENTS）；「停下」的那一帧从参考片段里找（still_start），不按整 5 秒算。
+PSNR 是按帧序号一一对的：码流、PSNR 记录、参考片段三者帧数必须相等，不等就不出数（参考片段截屏时可能漏帧，编码时不许补帧）。
 """
 import os
 import re
@@ -11,8 +13,10 @@ import time
 
 from . import measure_ui, quality, video
 
-SEGMENTS = [("滚动", 0, 5), ("静止", 5, 10), ("拖窗口", 10, 15), ("视频", 15, 20)]
-SETTLE_AT_S = 5      # 运动在第 5 秒停下：从这里数「几帧之后亮度 PSNR ≥ 40 dB」
+# 各段统计用的时间范围（秒）：每段掐头去尾至少 0.5 秒的保护带，段与段交界处的画面不算进任何一段
+SEGMENTS = [("滚动", 0.5, 3.5), ("静止", 5.5, 9.5), ("拖窗口", 10.5, 14.5), ("视频", 17, 20)]
+SETTLE_AT_S = 5      # 找不到静止起点时的退路：当作运动在第 5 秒停下，从这里数「几帧之后亮度 PSNR ≥ 40 dB」
+STILL_RUN_S = 0.25   # 连续这么久画面一点不变才算停下了（截屏补的重复帧、滚动中的短停顿只有一两帧）
 CHART_SECONDS = 2
 
 _BASE = ["-usage", "ultralowlatency", "-rc", "cbr", "-b:v", "15M", "-maxrate", "20M"]
@@ -39,8 +43,10 @@ _ALWAYS = ["-frame_skipping", "0", "-filler_data", "0"]
 
 def encode_cmd(ffmpeg, input_args, capture, enc_args, out_path):
     """用和实际截屏同一条转色路径（连同它的色彩标记），把文件输入编成 .h264。input_args 是 -i 及其前面的输入选项。"""
+    # -fps_mode passthrough：输入有几帧就出几帧。不加的话 ffmpeg 对裸 h264 输出按固定帧率补帧
+    # （参考片段截屏漏帧时 592 帧会被补成 600 帧），PSNR 按序号对就错位了
     return [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", *input_args, "-vf", video.file_filter(capture),
-            *video.encode_args(enc_args=enc_args + _ALWAYS, capture=capture), out_path]
+            "-fps_mode", "passthrough", *video.encode_args(enc_args=enc_args + _ALWAYS, capture=capture), out_path]
 
 
 def _abs(program):
@@ -65,6 +71,37 @@ def psnr_cmd(ffmpeg, encoded, ref, fps, matrix, full, stats_name):
 
 def sizes_cmd(ffprobe, encoded):
     return [ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=size", "-of", "csv=p=0", encoded]
+
+
+def ref_frames_cmd(ffprobe, ref):
+    """数参考片段的帧数（数包，不解码）。输出是一个数。"""
+    return [ffprobe, "-v", "error", "-select_streams", "v:0", "-count_packets",
+            "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", ref]
+
+
+def framemd5_cmd(ffmpeg, ref):
+    """参考片段每一帧解码后的 MD5（打到标准输出）：两帧的 MD5 相同就是画面逐像素相同。"""
+    return [ffmpeg, "-hide_banner", "-loglevel", "error", "-i", ref, "-map", "0:v:0", "-f", "framemd5", "-"]
+
+
+def parse_framemd5(text):
+    """framemd5 的输出 → 每帧的 MD5 列表（每行最后一个逗号后面那一段；# 开头的是说明）。"""
+    return [line.rsplit(",", 1)[1].strip() for line in text.splitlines()
+            if "," in line and not line.lstrip().startswith("#")]
+
+
+def still_start(hashes, fps):
+    """静止画面的第一帧（运动停下的那一帧）的序号；找不到返回 None。
+
+    从滚动段的统计终点（SEGMENTS[0] 的结束秒）往后找：第一个「它后面连续 STILL_RUN_S 秒的帧都和它一模一样」的帧。
+    只看参考片段自己，和哪个候选、PSNR 多少都无关。
+    """
+    need, run = max(1, round(STILL_RUN_S * fps)), 0
+    for i in range(max(1, int(SEGMENTS[0][2] * fps)), len(hashes)):
+        run = run + 1 if hashes[i] == hashes[i - 1] else 0
+        if run >= need:
+            return i - need
+    return None
 
 
 def parse_sizes(text):
@@ -126,6 +163,8 @@ def screen(ffmpeg, ffprobe, ref, out_dir, fps, size, capture, matrix, full, name
     """跑一遍离线筛选，返回 {候选名: 结果字典}，同时逐行 log 出表格。
 
     某个候选编码失败或 PSNR 对比失败，就记下 ffmpeg 报错的末尾、跳过它。
+    开头先数一次参考片段的帧数（数不出就整个不做），再从参考片段里找静止起点（找不到按 SETTLE_AT_S 算，表头里注明）。
+    每个候选的码流帧数、PSNR 行数、参考帧数三者不相等时记「帧数对不上」并跳过：序号错位的 PSNR 没有意义。
     路径先都换成绝对路径：PSNR 那条命令要把工作目录换到输出目录里跑，相对路径到那里就找不到了。
     """
     ffmpeg, ffprobe, ref, out_dir = _abs(ffmpeg), _abs(ffprobe), os.path.abspath(ref), os.path.abspath(out_dir)
@@ -135,7 +174,19 @@ def screen(ffmpeg, ffprobe, ref, out_dir, fps, size, capture, matrix, full, name
     with open(chart, "wb") as f:
         f.write(measure_ui.chart_ppm(w, h))
     results = {}
-    log(HEADER)
+    r = run(ref_frames_cmd(ffprobe, ref), capture_output=True, text=True, errors="replace")
+    count = (r.stdout or "").strip().rstrip(",")
+    if r.returncode != 0 or not count.isdigit():
+        log(f"数不出参考片段的帧数，没法核对帧序号，不做筛选：{((r.stderr if r.returncode else r.stdout) or '').strip()[-300:]}")
+        return results
+    ref_frames = int(count)
+    r = run(framemd5_cmd(ffmpeg, ref), capture_output=True, text=True, errors="replace")
+    settle_at = still_start(parse_framemd5(r.stdout or ""), fps) if r.returncode == 0 else None
+    if settle_at is None:
+        settle_at = SETTLE_AT_S * fps
+        log(HEADER + f"（没找到静止起点，按第 {SETTLE_AT_S} 秒算）")
+    else:
+        log(HEADER + f"（静止起点：参考片段第 {settle_at} 帧，{settle_at / fps:.2f} 秒）")
     for name in names or CANDIDATES:
         enc = os.path.join(out_dir, f"{name}.h264")
         t0 = time.monotonic()
@@ -157,9 +208,12 @@ def screen(ffmpeg, ffprobe, ref, out_dir, fps, size, capture, matrix, full, name
             log(f"{name} | ffprobe 读帧大小失败：{(r.stderr or '').strip()[-300:]}")
             continue
         sizes = parse_sizes(r.stdout)
+        if not len(sizes) == len(values) == ref_frames:
+            log(f"{name} | 帧数对不上：码流 {len(sizes)}、PSNR {len(values)}、参考 {ref_frames}")
+            continue
         res = {"encode_fps": round(len(sizes) / took, 1) if took > 0 else None,
                "segments": quality.segment_stats(values, sizes, fps, SEGMENTS),
-               "settle": quality.settle_frames(values[:int(SEGMENTS[1][2] * fps)], SETTLE_AT_S * fps),   # 只看静止段：后面拖窗口、放视频的跌落不算
+               "settle": quality.settle_frames(values[:int(SEGMENTS[1][2] * fps)], settle_at),   # 只看静止段：后面拖窗口、放视频的跌落不算
                "bytes_max_kb": round(max(sizes) / 1024, 1) if sizes else None, "frames": len(sizes)}
         cenc, craw = os.path.join(out_dir, f"{name}.chart.h264"), os.path.join(out_dir, f"{name}.chart.yuv")
         cin = ["-loop", "1", "-framerate", str(fps), "-t", str(CHART_SECONDS), "-i", chart]
