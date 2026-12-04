@@ -277,6 +277,20 @@ class SuperviseTest(unittest.TestCase):
         self.assertEqual(cmd[i + 1:i + 5], ["-rc", "qvbr", "-qvbr_quality_level", "22"])
         self.assertTrue(any("截屏路径 cpu709，编码参数 -rc qvbr -qvbr_quality_level 22，色彩 (1, 0)" in l for l in self.logs))
 
+    def test_container_reaches_the_ffmpeg_command_and_the_mode_line(self):
+        self.go()
+        self.assertEqual(self.calls[0][2][-3:], ["-f", "h264", "pipe:1"])          # 默认见 video.CONTAINER
+        self.assertTrue(any("模式 smooth：" in l and l.endswith("，封装 h264") for l in self.logs), self.logs)
+        self.setUp()
+        self.a.container = "flv"
+        self.go()
+        self.assertEqual(self.calls[0][2][-3:], ["-f", "flv", "pipe:1"])
+        self.assertTrue(any("模式 smooth：" in l and l.endswith("，封装 flv") for l in self.logs), self.logs)
+        self.setUp()
+        with mock.patch.object(video, "CONTAINER", "flv"):                           # 模块默认值改了，不带参数也跟着变
+            self.go()
+        self.assertEqual(self.calls[0][2][-3:], ["-f", "flv", "pipe:1"])
+
     def test_switch_changes_display_mode_then_looks_up_the_new_rect(self):
         self.a.mode, self.a.switch = "native", True
         order = []
@@ -436,7 +450,7 @@ class SuperviseTest(unittest.TestCase):
                     mock.patch.object(usbscreen, "display", display, create=True):
                 self.go(rect=(1920, 0, 3968, 1536))
             line = next(l for l in self.logs if l.startswith("模式 native"))
-            self.assertTrue(line.endswith(want), line)
+            self.assertTrue(line.endswith(want + "，封装 h264"), line)   # 封装排在缩放后面
 
     def test_smooth_scale_note(self):
         for scale, want in ((150, "色彩 (1, 0)，缩放 150%"),
@@ -448,7 +462,7 @@ class SuperviseTest(unittest.TestCase):
                     mock.patch.object(usbscreen, "display", display, create=True):
                 self.go()
             line = next(l for l in self.logs if l.startswith("模式 smooth"))
-            self.assertTrue(line.endswith(want), line)
+            self.assertTrue(line.endswith(want + "，封装 h264"), line)
 
     def test_without_switch_flag_display_module_is_not_touched(self):
         with mock.patch.dict(sys.modules, {"usbscreen.display": None}):   # 一导入就报错

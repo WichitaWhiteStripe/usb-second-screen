@@ -136,6 +136,44 @@ class ModeAndCaptureTest(unittest.TestCase):
                                                          "-maxrate", "20M"])
             self.assertEqual(video.encode_args(bitrate_m=10)[6:10], ["-b:v", "10M", "-maxrate", "15M"])
 
+    def test_flv_container_ends_the_command_differently_and_keeps_the_colour_tag(self):
+        cmd = video.ffmpeg_cmd("f", 1, container="flv")
+        self.assertEqual(cmd[-6:], ["-flush_packets", "1", "-flvflags", "no_duration_filesize", "-f", "flv", "pipe:1"][1:])
+        # 参数集由 FLV 自己的参数集 tag 带：不再 dump_extra；色彩标记照打
+        self.assertEqual(cmd[cmd.index("-bsf:v") + 1], video.COLOR_TAG)
+        plain = video.ffmpeg_cmd("f", 1, capture="cpu", container="flv")     # 不打标记的路径：整个 -bsf:v 都不要
+        self.assertNotIn("-bsf:v", plain)
+        self.assertEqual(plain[plain.index("-g") + 2:], ["-flush_packets", "1", "-flvflags", "no_duration_filesize",
+                                                         "-f", "flv", "pipe:1"])
+        self.assertEqual(plain[plain.index("-c:v") - 2:plain.index("-c:v")], ["-fps_mode", "cfr"])
+        self.assertEqual(video.encode_args(container="flv")[-2:], ["-f", "flv"])
+        vpp = video.ffmpeg_cmd("f", 1, capture="vpp", container="flv")       # 路径自己定了帧同步方式的，照路径的来
+        self.assertEqual((vpp[14:16], vpp[-3:]), (["-fps_mode", "passthrough"], ["-f", "flv", "pipe:1"]))
+        self.assertEqual(vpp.count("-fps_mode"), 1)
+
+    def test_flv_keeps_constant_frame_rate_for_paths_that_rely_on_duplicated_frames(self):
+        # ffmpeg 对裸码流默认按固定帧率补帧，对 FLV 默认不补：路径没指定帧同步方式时，换成 FLV 要显式写 cfr，
+        # 否则出不满 60 张的路径（cpu709 等）帧数会掉一半
+        for name in ("cpu", "cpu709", "bgra"):
+            with self.subTest(name):
+                cmd = video.ffmpeg_cmd("f", 1, capture=name, container="flv")
+                i = cmd.index("-fps_mode")
+                self.assertEqual(cmd[i:i + 3], ["-fps_mode", "cfr", "-c:v"])
+                self.assertLess(cmd.index("-i"), i)                           # 输出选项，在输入之后
+                self.assertNotIn("-fps_mode", video.ffmpeg_cmd("f", 1, capture=name, container="h264"))
+        self.assertEqual(video.sync_args("cpu709"), [])
+        self.assertEqual(video.sync_args("cpu709", "flv"), ["-fps_mode", "cfr"])
+        self.assertEqual(video.sync_args("vpp", "flv"), ["-fps_mode", "passthrough"])
+
+    def test_container_default_is_read_at_call_time_and_checked(self):
+        self.assertEqual((video.CONTAINERS, video.CONTAINER), (("h264", "flv"), "h264"))
+        with mock.patch.object(video, "CONTAINER", "flv"):
+            self.assertEqual(video.ffmpeg_cmd("f", 1)[-3:], ["-f", "flv", "pipe:1"])
+            self.assertEqual(video.ffmpeg_cmd("f", 1, container="h264")[-3:], ["-f", "h264", "pipe:1"])
+            self.assertEqual(video.encode_args()[-2:], ["-f", "h264"])       # 离线筛选不跟着变
+        with self.assertRaises(ValueError):
+            video.ffmpeg_cmd("f", 1, container="mkv")
+
     def test_unknown_capture_is_an_error(self):
         with self.assertRaises(KeyError):
             video.ffmpeg_cmd("f", 0, capture="nope")

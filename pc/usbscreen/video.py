@@ -10,6 +10,7 @@ import threading
 import time
 
 from .annexb import AccessUnitSplitter, nal_units
+from .flv import FlvError, FlvSplitter
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -69,6 +70,13 @@ ENC_ARGS = ["-usage", "ultralowlatency", "-profile:v", "high", "-rc", "cbr", "-b
             "-frame_skipping", "0", "-filler_data", "0"]
 
 
+# ffmpeg 输出用哪种封装。"h264" 是裸 Annex-B：一帧收没收完要等下一帧的开头出现才知道，每帧多等一个帧间隔。
+# "flv" 每帧自带长度，读够就交（flv.FlvSplitter）；发给 iPad 的内容不变。
+# 封装还影响 ffmpeg 补不补帧，见 sync_args。
+CONTAINERS = ("h264", "flv")
+CONTAINER = "h264"
+
+
 def path_color(capture=None):
     """这条截屏路径的 (色彩矩阵, 范围)，填进画面配置消息。"""
     return CAPTURES[CAPTURE if capture is None else capture].color
@@ -81,9 +89,14 @@ def capture_args(capture, output_idx, fps):
     return ["-fflags", "nobuffer", *c.pre, "-f", "lavfi", "-i", graph]
 
 
-def sync_args(capture):
-    """这条路径的帧同步参数（输出选项，放在 -c:v 之前）；用 ffmpeg 默认时是空表。"""
-    mode = CAPTURES[capture].fps_mode
+def sync_args(capture, container="h264"):
+    """这条路径的帧同步参数（输出选项，放在 -c:v 之前）；用 ffmpeg 默认时是空表。
+
+    路径自己没指定时，裸码流不写（ffmpeg 对它默认按固定帧率补帧）；FLV 要显式写 cfr：
+    ffmpeg 对 FLV 默认不补帧（同一个输入，-f h264 出 119 帧其中 59 帧是补的，-f flv 只出 60 帧），
+    不写的话 cpu709 这类出不满 60 张的路径一换封装，iPad 收到的帧数就掉一半。
+    """
+    mode = CAPTURES[capture].fps_mode or ("cfr" if container == "flv" else None)
     return ["-fps_mode", mode] if mode else []
 
 
@@ -95,23 +108,32 @@ def file_filter(capture):
     return "format=bgra,hwupload," + tail   # 显卡内的路径：文件输入先上传成显卡帧（要配这条路径的 pre 参数）
 
 
-def encode_args(bitrate_m=15, enc_args=None, capture=None):
-    """编码器那一段的命令行参数（从 -c:v 到 -f h264，不含输出），截屏和离线筛选共用。色彩标记跟着截屏路径走。给了 enc_args（或模块默认的 ENC_ARGS 不是 None，现在就是这样）时整段替换码控参数（含 -usage），bitrate_m 不再生效。"""
+def encode_args(bitrate_m=15, enc_args=None, capture=None, container="h264"):
+    """编码器那一段的命令行参数（从 -c:v 到 -f h264，不含输出），截屏和离线筛选共用。色彩标记跟着截屏路径走。给了 enc_args（或模块默认的 ENC_ARGS 不是 None，现在就是这样）时整段替换码控参数（含 -usage），bitrate_m 不再生效。
+
+    container="flv" 时结尾是 -f flv：参数集由 FLV 自己的参数集 tag 带，不再加 dump_extra；
+    离线筛选要的是能直接解码的文件，一直用默认的 "h264"。
+    """
+    if container not in CONTAINERS:
+        raise ValueError(f"不认识的封装 {container!r}")
     enc_args = ENC_ARGS if enc_args is None else enc_args
     if enc_args is None:
         enc_args = ["-usage", "ultralowlatency", "-rc", "cbr", "-b:v", f"{bitrate_m}M", "-maxrate", f"{bitrate_m + 5}M"]
     tag = CAPTURES[CAPTURE if capture is None else capture].tag
-    return ["-c:v", "h264_amf", *enc_args, "-bf", "0", "-g", str(GOP),
-            "-bsf:v", (tag + "," if tag else "") + "dump_extra", "-flush_packets", "1", "-f", "h264"]
+    bsf = ",".join(x for x in (tag, "dump_extra" if container == "h264" else None) if x)
+    # no_duration_filesize：管道不能回头改文件头，不让 FLV 在结束时去补时长和文件大小（否则退出时多一条警告）
+    out = ["-flush_packets", "1", *(["-flvflags", "no_duration_filesize"] if container == "flv" else []), "-f", container]
+    return ["-c:v", "h264_amf", *enc_args, "-bf", "0", "-g", str(GOP), *(["-bsf:v", bsf] if bsf else []), *out]
 
 
-def ffmpeg_cmd(ffmpeg, output_idx, fps=60, bitrate_m=15, capture=None, enc_args=None):
+def ffmpeg_cmd(ffmpeg, output_idx, fps=60, bitrate_m=15, capture=None, enc_args=None, container=None):
     # ddagrab 之后必须 hwdownload：显卡帧直接给 h264_amf 在这个 ffmpeg 上不通（SubmitInput error 18，见 step2-m2-probe.md）
     # 例外是 vpp 路径：显卡帧先过 vpp_amf，出来的是 AMF 自己的帧，h264_amf 收
     # 不指定 capture 时走 CAPTURE（现在是 cpu709）：转色放在 CPU 上，不和浏览器、桌面合成抢显卡，放视频时不掉帧
     capture = CAPTURE if capture is None else capture
+    container = CONTAINER if container is None else container
     return [ffmpeg, "-hide_banner", "-loglevel", "error", *capture_args(capture, output_idx, fps),
-            *sync_args(capture), *encode_args(bitrate_m, enc_args, capture), "pipe:1"]
+            *sync_args(capture, container), *encode_args(bitrate_m, enc_args, capture, container), "pipe:1"]
 
 
 def parse_resolution(log):
@@ -264,7 +286,8 @@ class VideoSource:
     def __init__(self, cmd):
         self._p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    bufsize=0, creationflags=_NO_WINDOW)
-        self._splitter = AccessUnitSplitter()
+        # 命令以 -f flv <输出> 结尾就按 FLV 拆帧，否则按裸 Annex-B；两种拆出来的都是 Annex-B 的一帧
+        self._splitter = FlvSplitter() if list(cmd[-3:-1]) == ["-f", "flv"] else AccessUnitSplitter()
         self._err = collections.deque(maxlen=50)
         threading.Thread(target=self._drain_stderr, daemon=True).start()
 
@@ -291,7 +314,12 @@ class VideoSource:
             if not chunk:
                 yield from self._splitter.flush()
                 return
-            yield from self._splitter.feed(chunk)
+            try:
+                frames = self._splitter.feed(chunk)
+            except FlvError as e:  # 流对不上：当作画面源结束（原因进错误输出的末尾），由会话照「自行结束」重来
+                self._err.append(f"ffmpeg 的输出不是预期的 FLV：{e}")
+                return
+            yield from frames
 
     def close(self):
         try:

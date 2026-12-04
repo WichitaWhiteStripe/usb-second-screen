@@ -85,6 +85,7 @@ def supervise(a, rect=None, probe=None, stop=None, replay=None):
     mode = video.MODES[getattr(a, "mode", "smooth")]
     capture = getattr(a, "capture", None) or video.CAPTURE
     enc_args = shlex.split(a.enc_args) if getattr(a, "enc_args", None) else None
+    container = getattr(a, "container", None) or video.CONTAINER
     width, height = mode.width, mode.height
     switch = getattr(a, "switch", False)  # 只有真正要推画面的子命令才改显示模式
 
@@ -133,8 +134,10 @@ def supervise(a, rect=None, probe=None, stop=None, replay=None):
     if replay is None:
         log(f"虚拟屏 ddagrab output_idx={out}，桌面矩形 {rect}")
         log(f"模式 {mode.name}：{width}x{height}，{mode.fps} 帧，截屏路径 {capture}，"
-            f"编码参数 {' '.join(enc_args) if enc_args else '默认'}，色彩 {video.path_color(capture)}{_scale_note(mode, rect)}")
-        video_cmd = lambda fps: video.ffmpeg_cmd(a.ffmpeg, out, fps=fps, capture=capture, enc_args=enc_args)
+            f"编码参数 {' '.join(enc_args) if enc_args else '默认'}，色彩 {video.path_color(capture)}"
+            f"{_scale_note(mode, rect)}，封装 {container}")
+        video_cmd = lambda fps: video.ffmpeg_cmd(a.ffmpeg, out, fps=fps, capture=capture, enc_args=enc_args,
+                                                 container=container)
         extra = {"fps_top": mode.fps, "color": video.path_color(capture)}  # 回退可能改了 mode，循环之后再取
     else:
         video_cmd = lambda fps: fps  # 回放：「命令」就是帧率，交给 FileSource
@@ -320,6 +323,8 @@ def main(argv=None):
     ap.add_argument("--keep-display", action="store_true", help="不切换虚拟屏的分辨率、也不改它的缩放（分辨率不对就等着）")
     ap.add_argument("--capture", choices=sorted(video.CAPTURES), help="截屏到编码器的路径（实验用，默认见 video.CAPTURE）")
     ap.add_argument("--enc-args", help='替换默认编码参数（实验用），例如 "-usage ultralowlatency -rc cbr -b:v 15M -maxrate 20M"；默认见 video.ENC_ARGS')
+    ap.add_argument("--container", choices=list(video.CONTAINERS),
+                    help="ffmpeg 输出的封装（实验用，默认见 video.CONTAINER）：h264 是裸码流，flv 每帧带长度、不用等下一帧")
     ap.add_argument("--scale", type=int, help="measure chart：虚拟屏的 Windows 缩放百分比（不写就读系统当前值）")
     ap.add_argument("--flips", type=int, default=200, help="measure latency：要配成多少次翻转")
     ap.add_argument("--dump-dir", default="decode-dumps", help="iPad 报解码错误时，出错前 2 秒的码流存到这里")
