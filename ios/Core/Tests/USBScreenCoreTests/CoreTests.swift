@@ -481,6 +481,16 @@ final class PacingStatsTests: XCTestCase {
         XCTAssertEqual(d["ticks_step2"] as? Int, 1)   // 只有最后那个 1（它前面隔了一个空周期）
         XCTAssertEqual(d["ticks1"] as? Int, 5)
         XCTAssertEqual(s.take()["ticks_step2"] as? Int, 0)
+        // 以空周期开头：第一帧之前没有参照帧，「空、有」不算隔 2 个周期；之后照常
+        var v = PacingStats()
+        for n in [0, 1] { v.tick(newFrames: n) }
+        XCTAssertEqual(v.take()["ticks_step2"] as? Int, 0)
+        for n in [0, 1, 0, 1] { v.tick(newFrames: n) }
+        XCTAssertEqual(v.take()["ticks_step2"] as? Int, 2)
+        // 第一帧之前空了好几个周期：一样没有参照，只有后面那一对算
+        var w = PacingStats()
+        for n in [0, 0, 0, 1, 0, 1] { w.tick(newFrames: n) }
+        XCTAssertEqual(w.take()["ticks_step2"] as? Int, 1)
     }
 
     func testPercentileNearestRank() {
@@ -524,20 +534,23 @@ final class ReadbackTests: XCTestCase {
     }
 
     func testCopyNV12HonoursStrideAndOffsets() {
-        // 8×4 的画面，亮度每行 10 字节（后 2 字节是填充），色度每行 12 字节（后 4 字节是填充）
-        let width = 8, height = 4, lumaStride = 10, chromaStride = 12
+        // 8×8 的画面，亮度每行 10 字节（后 2 字节是填充），色度每行 12 字节（后 4 字节是填充）
+        let width = 8, height = 8, lumaStride = 10, chromaStride = 12
         var luma = [UInt8](repeating: 0xEE, count: lumaStride * height)
         var chroma = [UInt8](repeating: 0xEE, count: chromaStride * height / 2)
         for y in 0..<height { for x in 0..<width { luma[y * lumaStride + x] = UInt8(y * 16 + x) } }
         for y in 0..<(height / 2) { for x in 0..<width { chroma[y * chromaStride + x] = UInt8(0x80 + y * 16 + x) } }
-        let rect = Readback.clamp([2, 2, 4, 2], width: width, height: height)!
+        let rect = Readback.clamp([2, 2, 4, 4], width: width, height: height)!
         let out = luma.withUnsafeBytes { l in
             chroma.withUnsafeBytes { c in
                 Readback.copyNV12(luma: l.baseAddress!, lumaStride: lumaStride, chroma: c.baseAddress!, chromaStride: chromaStride, rect: rect)
             }
         }
-        // 亮度：第 2、3 行的第 2~5 列；色度：第 1 行（对应亮度第 2、3 行）的第 2~5 字节
-        XCTAssertEqual([UInt8](out), [0x22, 0x23, 0x24, 0x25, 0x32, 0x33, 0x34, 0x35, 0x92, 0x93, 0x94, 0x95])
+        // 亮度：第 2~5 行的第 2~5 列；色度：第 1、2 行（对应亮度第 2~5 行）的第 2~5 字节。
+        // 色度拷了两行：行步进写错（用了亮度的步进、或没乘行号）第二行就对不上
+        XCTAssertEqual([UInt8](out), [0x22, 0x23, 0x24, 0x25, 0x32, 0x33, 0x34, 0x35,
+                                      0x42, 0x43, 0x44, 0x45, 0x52, 0x53, 0x54, 0x55,
+                                      0x92, 0x93, 0x94, 0x95, 0xA2, 0xA3, 0xA4, 0xA5])
         XCTAssertEqual(out.count, rect.w * rect.h * 3 / 2)
     }
 

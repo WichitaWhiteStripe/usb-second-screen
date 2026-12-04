@@ -26,6 +26,8 @@ final class ViewController: UIViewController, ServerDelegate {
     private let status = UILabel()      // 屏幕中间的连接状态
     private let recovering = UILabel()  // 角落的小提示：已连上，但这一轮的第一帧还没到
     private let sendQueue = DispatchQueue(label: "control.send")  // 所有发往电脑的消息都从这里发，主线程和解码线程不碰 socket
+    private static let invalidSessionCode: Int32 = -12903        // kVTInvalidSessionErr
+    private static let invalidSessionGrace = 0.15                // 秒；里程碑 1 实测解码器报错比「暂停」早约 7 ms
 
     // 以下只在主线程读写
     private var paused = false                // 不在前台（已发过「暂停」）
@@ -75,7 +77,20 @@ final class ViewController: UIViewController, ServerDelegate {
         decoder.onFrame = { [weak self] out in self?.decoded(out) }
         decoder.onNeedKeyframe = { [weak self] reason, code, epoch in
             guard let self = self else { return }
-            self.sendQueue.async { self.server.sendControl(Wire.keyframe(reason: reason, code: code, epoch: epoch)) }
+            let send = { self.sendQueue.async { self.server.sendControl(Wire.keyframe(reason: reason, code: code, epoch: epoch)) } }
+            if code == ViewController.invalidSessionCode {
+                // 「解码会话已失效」多半是 App 正在失去前台：系统先收走了解码会话，「暂停」还没来得及发。
+                // 等一小会儿再看：已经暂停了就不要完整帧（回到前台电脑本来就会开新世代）；没暂停再照常要
+                DispatchQueue.main.asyncAfter(deadline: .now() + ViewController.invalidSessionGrace) {
+                    if !self.paused { send() }
+                }
+            } else {
+                send()
+            }
+        }
+        decoder.onReadback = { [weak self] m in
+            guard let self = self else { return }
+            self.sendQueue.async { self.server.sendControl(Wire.readback(m)) }
         }
         helloFields = ViewController.readHelloFields()
         server.delegate = self
@@ -214,6 +229,7 @@ final class ViewController: UIViewController, ServerDelegate {
         fields["dropped"] = s.dropped
         fields["last_error"] = s.lastError
         fields["thermal"] = ProcessInfo.processInfo.thermalState.rawValue  // 0 正常、1 偏热、2 严重、3 危急
+        if !s.vtMatrix.isEmpty { fields["vt_matrix"] = s.vtMatrix }      // 解码器自己标的色彩矩阵，核对颜色用
         sendQueue.async { [server] in server.sendControl(Wire.stats(fields)) }
     }
 
@@ -343,7 +359,11 @@ final class ViewController: UIViewController, ServerDelegate {
     }
 
     func serverMeasure(_ m: MeasureMsg) {
-        decoder.probeLuma = m.mode == 1  // 模式 2（回传一块）在里程碑 2 实现
+        if m.mode == 2 {  // 回传一块：下一帧回一次，不动亮度探测的开关
+            if let rect = m.rect { decoder.armReadback(rect) }
+            return
+        }
+        decoder.probeLuma = m.mode == 1
         DispatchQueue.main.async { self.lumaHigh = nil }
     }
 

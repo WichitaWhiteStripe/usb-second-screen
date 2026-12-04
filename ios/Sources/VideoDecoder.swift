@@ -15,12 +15,15 @@ final class VideoDecoder {
     struct Stats {
         var fps = 0, errors = 0, dropped = 0, lastError = 0, inflightMax = 0
         var avgMs = 0.0, maxMs = 0.0
+        var vtMatrix = ""  // 解码器自己给画面标的色彩矩阵（没标是空串）；只为核对颜色，进每秒统计
     }
 
     /// 每解出一帧调用一次（VideoToolbox 的线程）
     var onFrame: ((Output) -> Void)?
     /// 需要一个完整帧才能继续：reason 1 解码出错、2 会话建不起来、3 长时间无帧；code 是系统错误码；同一原因最多每 500 ms 一次
     var onNeedKeyframe: ((_ reason: UInt8, _ code: Int32, _ epoch: UInt16) -> Void)?
+    /// 回传一块（规格 4.3）：armReadback 之后解出的第一帧，把那块像素拷出来交给它，只回一次（VideoToolbox 的线程）
+    var onReadback: ((ReadbackMsg) -> Void)?
     /// 亮度探测开关（规格 4.1 甲）。控制读线程写、画面读线程读，所以过锁。
     var probeLuma: Bool {
         get { lock.lock(); defer { lock.unlock() }; return probeLumaOn }
@@ -35,6 +38,10 @@ final class VideoDecoder {
     private let lock = NSLock()        // 保护下面这些；解码回调在别的线程
     private var waitingForIDR = true
     private var probeLumaOn = false
+    private var readbackRect: [UInt16]?  // 等着回传的矩形；回传一次后清掉
+    private var outputFullRange = false  // 这一世代解码输出是不是全范围（由画面配置定）
+    private var colorMatrix: UInt8 = 0   // 画面配置里的色彩矩阵：1 是 BT.709，0 是未指定
+    private var vtMatrix = ""
     private var frames = 0, errors = 0, dropped = 0, lastError: OSStatus = 0
     private var msTotal = 0.0, msMax = 0.0
     private var inflight = 0, inflightMax = 0
@@ -44,7 +51,7 @@ final class VideoDecoder {
     func takeStats() -> Stats {
         lock.lock(); defer { lock.unlock() }
         let s = Stats(fps: frames, errors: errors, dropped: dropped, lastError: Int(lastError), inflightMax: inflightMax,
-                      avgMs: frames > 0 ? msTotal / Double(frames) : 0, maxMs: msMax)
+                      avgMs: frames > 0 ? msTotal / Double(frames) : 0, maxMs: msMax, vtMatrix: vtMatrix)
         frames = 0; errors = 0; dropped = 0; lastError = 0; msTotal = 0; msMax = 0; inflightMax = inflight
         return s
     }
@@ -63,13 +70,18 @@ final class VideoDecoder {
         teardown()
     }
 
+    /// 下一帧解出来时回传这块矩形（[x, y, w, h]，画面像素）。任意线程。
+    func armReadback(_ rect: [UInt16]) {
+        lock.lock(); readbackRect = rect; lock.unlock()
+    }
+
     private func teardown() {
         if let s = session {
             VTDecompressionSessionWaitForAsynchronousFrames(s)
             VTDecompressionSessionInvalidate(s)
         }
         session = nil; format = nil
-        lock.lock(); waitingForIDR = true; inflight = 0; lock.unlock()
+        lock.lock(); waitingForIDR = true; inflight = 0; readbackRect = nil; lock.unlock()
     }
 
     /// 画面配置：世代号比当前新（或还没有世代）就重建解码会话，进入「等完整帧」；旧世代的配置忽略。
@@ -78,7 +90,12 @@ final class VideoDecoder {
         if let e = epoch, !Wire.isNewer(c.epoch, than: e) { return }
         teardown()
         // 新世代：要完整帧的限频从头算。电脑端按世代去重，上个世代刚要过不该把这个世代的请求压掉
-        lock.lock(); epoch = c.epoch; lastGood = CACurrentMediaTime(); lastRequest = 0; lock.unlock()
+        // 解码输出的范围跟着码流走，解码器里不做范围换算：码流是有限范围（或没说）就要有限范围的输出
+        let full = c.fullRange == 1
+        lock.lock()
+        epoch = c.epoch; lastGood = CACurrentMediaTime(); lastRequest = 0
+        outputFullRange = full; colorMatrix = c.matrix; vtMatrix = ""
+        lock.unlock()
         var fmt: CMFormatDescription?
         let sps = c.sps, pps = c.pps
         // 空的参数集建不了会话（空 Data 也没有可取的地址）：按「会话建不起来」处理
@@ -92,7 +109,8 @@ final class VideoDecoder {
             }
         }
         if st == noErr, let f = fmt {
-            let attrs: [CFString: Any] = [kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            let pixelFormat = full ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            let attrs: [CFString: Any] = [kCVPixelBufferPixelFormatTypeKey: pixelFormat,
                                           kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any]]
             var s: VTDecompressionSession?
             st = VTDecompressionSessionCreate(allocator: kCFAllocatorDefault, formatDescription: f, decoderSpecification: nil,
@@ -157,7 +175,18 @@ final class VideoDecoder {
                 self.frames += 1
                 let ms = (now - t0) * 1000
                 self.msTotal += ms; self.msMax = max(self.msMax, ms); self.lastGood = now
+                let first = self.frames == 1, matrix = self.colorMatrix, full = self.outputFullRange
+                let rect = self.readbackRect
+                self.readbackRect = nil
                 self.lock.unlock()
+                if first {  // 每秒看一次解码器自己标的矩阵（在我们改标记之前）
+                    let m = (CVBufferGetAttachment(image, kCVImageBufferYCbCrMatrixKey, nil)?.takeUnretainedValue() as? String) ?? ""
+                    self.lock.lock(); self.vtMatrix = m; self.lock.unlock()
+                }
+                if matrix == 1 { VideoDecoder.tagBT709(image) }
+                if let rect = rect, let m = VideoDecoder.readback(image, rect: rect, epoch: ep, seq: seq, full: full) {
+                    self.onReadback?(m)
+                }
                 self.onFrame?(Output(epoch: ep, seq: seq, tRecv: tRecv, tDecoded: nowUs(), image: image,
                                      luma: probe ? VideoDecoder.centerLuma(image) : nil))
             } else if !already {
@@ -195,6 +224,28 @@ final class VideoDecoder {
         if due { lastRequest = now }
         lock.unlock()
         if due, let e = e { onNeedKeyframe?(3, 0, e) }
+    }
+
+    /// 画面配置说码流是 BT.709：把这一条写到画面上，显示图层按它转成 RGB（不依赖解码器自己猜）。
+    static func tagBT709(_ image: CVImageBuffer) {
+        CVBufferSetAttachment(image, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(image, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(image, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+    }
+
+    /// 把解码结果里的一块矩形原样拷出来（NV12）。画面不是双平面、矩形不合法时返回 nil。
+    static func readback(_ image: CVImageBuffer, rect: [UInt16], epoch: UInt16, seq: UInt32, full: Bool) -> ReadbackMsg? {
+        CVPixelBufferLockBaseAddress(image, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
+        guard CVPixelBufferGetPlaneCount(image) == 2,
+              let luma = CVPixelBufferGetBaseAddressOfPlane(image, 0), let chroma = CVPixelBufferGetBaseAddressOfPlane(image, 1),
+              let r = Readback.clamp(rect, width: CVPixelBufferGetWidthOfPlane(image, 0),
+                                     height: CVPixelBufferGetHeightOfPlane(image, 0)) else { return nil }
+        let pixels = Readback.copyNV12(luma: UnsafeRawPointer(luma), lumaStride: CVPixelBufferGetBytesPerRowOfPlane(image, 0),
+                                       chroma: UnsafeRawPointer(chroma), chromaStride: CVPixelBufferGetBytesPerRowOfPlane(image, 1),
+                                       rect: r)
+        return ReadbackMsg(epoch: epoch, seq: seq, format: full ? Readback.formatFullRange : Readback.formatVideoRange,
+                           x: UInt16(r.x), y: UInt16(r.y), w: UInt16(r.w), h: UInt16(r.h), pixels: pixels)
     }
 
     /// 画面中心 16×16 像素的亮度均值（只读亮度面的 256 个字节）。

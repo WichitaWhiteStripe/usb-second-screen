@@ -22,6 +22,8 @@ enum Readback {
 
     /// 从 NV12 的亮度面和色度面（Cb Cr 交替，每行 width 字节）里拷出矩形：先 w×h 字节亮度，再 w×h/2 字节色度。
     /// rect 必须是 clamp 给出的（偶数、在画面内）；stride 是各平面每行的字节数（可能比宽度大）。
+    /// 前置条件：两个指针来自 CVPixelBuffer 时，整个调用期间调用方要一直持有 CVPixelBufferLockBaseAddress（解锁后地址失效）；
+    /// rect 要由 clamp 以平面 0（亮度面）的宽和高算出，本函数不再检查越界。
     static func copyNV12(luma: UnsafeRawPointer, lumaStride: Int, chroma: UnsafeRawPointer, chromaStride: Int,
                          rect: Rect) -> Data {
         var out = Data(capacity: rect.w * rect.h * 3 / 2)

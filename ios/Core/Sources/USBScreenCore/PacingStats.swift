@@ -7,14 +7,14 @@ struct PacingStats {
     private(set) var step2 = 0          // 恰好一帧、且距上一个有新帧的周期正好 2 个周期：30 帧模式下的「准点」帧
     private(set) var inflightMax = 0
     private var gap = 0                 // 当前连续没有新帧的周期数，跨秒延续
-    private var sinceFrame = 0          // 距上一个有新帧的周期过了几个周期，跨秒延续
+    private var sinceFrame: Int?        // 距上一个有新帧的周期过了几个周期，跨秒延续；还没有过带新帧的周期时为 nil（没有参照，不计 step2）
     private var lastArrival: Double?    // 上一次解码回调的时刻（秒），跨秒延续
     private var arrivals: [Double] = [] // 解码回调间隔，毫秒
     private var cursor: [Double] = []   // 光标从钩子时刻到下一个刷新时刻，毫秒
 
     /// 每个刷新周期调用一次；newFrames 是上个周期以来新解出的帧数。
     mutating func tick(newFrames: Int) {
-        sinceFrame += 1
+        if let n = sinceFrame { sinceFrame = n + 1 }
         if newFrames == 0 {
             ticks0 += 1; gap += 1; gapMax = max(gapMax, gap)
         } else {
