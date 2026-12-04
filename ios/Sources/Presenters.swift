@@ -98,6 +98,8 @@ private func fitted(_ videoSize: CGSize, in bounds: CGRect) -> CGRect {
 /// 〔未核实〕这台设备上 4:2:0 双平面的 IOSurface 能不能直接当图层内容、颜色对不对：上机看截图和回传。
 final class ContentsPresenter: Presenter {
     private let imageLayer = CALayer()
+    /// 正在显示的那一帧：拿着它直到下一帧换上或清掉，解码器的缓冲池就不会在它还在屏幕上时拿去复用
+    private var current: CVImageBuffer?
     var layer: CALayer { return imageLayer }
 
     init() {
@@ -116,6 +118,7 @@ final class ContentsPresenter: Presenter {
         CATransaction.setDisableActions(true)   // 换内容不要系统自带的渐变动画
         imageLayer.contents = surface
         CATransaction.commit()
+        current = image
         return true
     }
 
@@ -124,6 +127,7 @@ final class ContentsPresenter: Presenter {
         CATransaction.setDisableActions(true)
         imageLayer.contents = nil
         CATransaction.commit()
+        current = nil
     }
 
     func layout(bounds: CGRect, videoSize: CGSize) {
@@ -201,7 +205,14 @@ final class MetalPresenter: Presenter {
     }
 
     func show(_ image: CVImageBuffer, target: CFTimeInterval) -> Bool {
-        guard let cache = cache, CVPixelBufferGetPlaneCount(image) == 2 else { return false }
+        guard let cache = cache else {
+            Presenters.fail("metal: 纹理缓存没有了")
+            return false
+        }
+        guard CVPixelBufferGetPlaneCount(image) == 2 else {
+            Presenters.fail("metal: 画面不是双平面（平面数 \(CVPixelBufferGetPlaneCount(image))）")
+            return false
+        }
         let w = CVPixelBufferGetWidthOfPlane(image, 0), h = CVPixelBufferGetHeightOfPlane(image, 0)
         let size = CGSize(width: w, height: h)
         if metalLayer.drawableSize != size { metalLayer.drawableSize = size }   // 可绘制对象和画面一样大：原生分辨率时一比一

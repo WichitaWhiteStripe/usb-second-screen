@@ -217,7 +217,15 @@ final class ViewController: UIViewController, ServerDelegate {
         if roundStarting {
             // 新会话或刚回到前台，首帧还没显示：等画面的这一段不是卡顿，不记节奏、不发统计；该要完整帧照要
             statsLock.lock(); pendingCursor.removeAll(); statsLock.unlock()
-            if now - lastStats >= 1 { lastStats = now; decoder.checkStall(active: server.hasVideo) }
+            if now - lastStats >= 1 {
+                lastStats = now
+                decoder.checkStall(active: server.hasVideo)
+                // 首帧一直画不出来（每帧都交不出去）时走不到 sendStats：失败原因在这里单发一条，只带显示方式和原因
+                if let e = Presenters.takeError() {
+                    let fields: [String: Any] = ["display": display.label, "display_error": e]
+                    sendQueue.async { [server] in server.sendControl(Wire.stats(fields)) }
+                }
+            }
             return
         }
         let offset = server.clockOffsetUs
